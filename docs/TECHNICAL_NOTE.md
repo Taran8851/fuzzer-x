@@ -50,13 +50,13 @@ desock layer and the oracle host.
 ```
 firmware image ──► build.sh ──► liboracle.so (ARM uClibc)  + dummy_parser
                                    │
-run.sh ──► gen_seeds.py ──► seeds ─┤
+run.sh ──► fzxtools seeds ──► seeds┤
                                    ▼
-        AFL++ (qemu mode, afl-qemu-trace, ARM)  ◄── AFL_PRELOAD=liboracle.so
+   fzxfuzz (LibAFL ForkserverExecutor) ─► afl-qemu-trace (ARM)  ◄─ LD_PRELOAD=liboracle.so
                                    │  edge coverage over {config branch, packet}
                                    ▼
-                    crashes / hangs ──► triage.py ──► findings/<id>/{min_input.bin, repro.sh, finding.json}
-                                                         + metrics.json
+          crashes / hangs ──► fzxtools triage ──► findings/<id>/{min_input.bin, repro.sh, finding.json}
+                                                      + fzxtools metrics ─► metrics.json
 ```
 
 `liboracle.so` (single preloaded shim, no `dlsym`, needs only `libc.so.0`) does
@@ -66,10 +66,20 @@ co-fuzzing seam; **(c)** oracles — command-injection (taint-tied to the input)
 and SIGSEGV/SIGABRT/SIGBUS capture with the **faulting PC** for dedup; **(d)**
 one-connection-per-exec desock so the request arrives on stdin.
 
-The engine is **stock AFL++ in qemu mode** — which is *also the mandated
-baseline tool*, so BASELINE vs NOVEL differ by exactly one environment variable
-(`ORACLE_MODE`) over identical seeds, hardware and `afl-qemu-trace` coverage.
-That makes the comparison fair by construction.
+The engine is **LibAFL** (`fzxfuzz`): a `ForkserverExecutor` driving
+`afl-qemu-trace` (ARM user-mode qemu) with a `HitcountsMapObserver` over the
+shared coverage map, `MaxMapFeedback` for corpus, and `Crash`/`Timeout`
+objectives. BASELINE vs NOVEL differ by exactly one environment variable
+(`ORACLE_MODE`) over identical seeds, hardware and coverage — so the measured
+contribution of the config seam is fair by construction. The mandated external
+SOTA baseline (AFL++/qemuafl) is reproducible from the same vendored
+`afl-qemu-trace`.
+
+**Toolchain pin:** LibAFL 0.13.2's observer lookup relies on a stable-
+specialization trick in `libafl_bolts::type_eq` that rustc ≳ 1.9x no longer
+honors (every `ObserversTuple::get` silently returns `None`). `rust-toolchain.toml`
+pins **rustc 1.89.0**, which honors it and still supports the edition-2024
+dependencies. `fzxtools` is std-only and builds on any toolchain.
 
 ## 3. Measured results (C2 / C3)
 
