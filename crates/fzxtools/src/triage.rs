@@ -338,6 +338,43 @@ fn format_cfg_json(entries: &[CfgEntry], config_gated: bool) -> String {
     )
 }
 
+fn parse_hex_field(doc: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":\"0x");
+    let start = doc.find(&pat)? + pat.len();
+    let rest = &doc[start..];
+    let end = rest.find('"')?;
+    u64::from_str_radix(&rest[..end], 16).ok()
+}
+
+fn load_text_bounds(scout_path: Option<String>) -> Option<(u64, u64, bool)> {
+    let p = scout_path?;
+    let doc = fs::read_to_string(p).ok()?;
+    let lo = parse_hex_field(&doc, "text_lo")?;
+    let hi = parse_hex_field(&doc, "text_hi")?;
+    if hi <= lo {
+        return None;
+    }
+    let is_pie = doc.contains("\"is_pie\":true");
+    Some((lo, hi, is_pie))
+}
+
+fn pc_in_target_bounds(pc_hex: Option<&str>, bounds: Option<(u64, u64, bool)>) -> bool {
+    let Some((lo, hi, is_pie)) = bounds else {
+        return true;
+    };
+    let Some(v) = pc_hex.and_then(|p| u64::from_str_radix(p, 16).ok()) else {
+        return true;
+    };
+    if v >= lo && v < hi {
+        return true;
+    }
+    // qemu-arm loads ARM32 PIE (ET_DYN) executables at base 0x40000000.
+    if is_pie && v >= 0x4000_0000u64.saturating_add(lo) && v < 0x4000_0000u64.saturating_add(hi) {
+        return true;
+    }
+    false
+}
+
 pub fn run(args: &[String]) -> i32 {
     let out = req(args, "--out");
     let findings = req(args, "--findings");
@@ -350,6 +387,7 @@ pub fn run(args: &[String]) -> i32 {
         replays: std::cell::Cell::new(0),
     };
     let auth = opt(args, "--auth-label").unwrap_or_else(|| "pre-auth".into());
+    let text_bounds = load_text_bounds(opt(args, "--scout"));
 
     let crdir = Path::new(&out).join("crashes");
     let mut solutions: Vec<std::path::PathBuf> = Vec::new();
@@ -371,6 +409,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut md_rows: Vec<String> = Vec::new();
     let mut config_gated_count = 0usize;
     let mut remote_count = 0usize;
+    let mut filtered_harness = 0usize;
     let raw = solutions.len();
     let mut seq = 0usize;
 
@@ -381,6 +420,15 @@ pub fn run(args: &[String]) -> i32 {
         };
         let o = replay(&ctx, &data, 5);
         if !o.reproduced {
+            continue;
+        }
+        // Credibility guard: quarantine SIG* crashes whose faulting PC is outside
+        // the target binary's .text bounds (e.g. faults inside liboracle/libpthread).
+        if o.kind == "crash"
+            && o.tag.as_deref().map_or(false, |t| t.starts_with("SIG"))
+            && !pc_in_target_bounds(o.pc.as_deref(), text_bounds)
+        {
+            filtered_harness += 1;
             continue;
         }
         let tag = o.tag.clone().unwrap_or_else(|| "SIG".into());
@@ -538,10 +586,11 @@ pub fn run(args: &[String]) -> i32 {
         .collect::<Vec<_>>()
         .join(",");
     let summary = format!(
-        "{{\"total_raw\":{},\"findings\":{},\"bug_classes_found\":[{}],\
+        "{{\"total_raw\":{},\"findings\":{},\"filtered_harness_artifacts\":{},\"bug_classes_found\":[{}],\
          \"config_gated_count\":{},\"remotely_reachable_count\":{},\"items\":[{}]}}",
         raw,
         items2.len(),
+        filtered_harness,
         classes_json,
         config_gated_count,
         remote_count,
@@ -555,6 +604,7 @@ pub fn run(args: &[String]) -> i32 {
     md.push_str(&format!("- **Target:** `{}`\n", ctx.target));
     md.push_str(&format!("- **Mode:** `{}`\n", ctx.mode));
     md.push_str(&format!("- **Raw objective inputs:** {}\n", raw));
+    md.push_str(&format!("- **Filtered out-of-target harness/lib crashes:** {}\n", filtered_harness));
     md.push_str(&format!("- **Verified unique findings:** {} ({} remotely reachable, {} config-gated)\n\n", items2.len(), remote_count, config_gated_count));
     md.push_str("| Finding | Oracle Tag | CWE | Severity (CVSS v3.1) | Faulting PC / RA | Reachability | Required Config | Reproducer |\n");
     md.push_str("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n");
@@ -566,7 +616,7 @@ pub fn run(args: &[String]) -> i32 {
     fs::write(Path::new(&findings).join("REPORT.md"), md).ok();
 
     println!(
-        "[triage] raw={raw} solutions -> {} unique findings ({remote_count} remote, {config_gated_count} config-gated)",
+        "[triage] raw={raw} solutions -> {} unique findings ({remote_count} remote, {config_gated_count} config-gated, {filtered_harness} filtered harness artifacts)",
         items2.len()
     );
     for (folder, key, _) in &items {

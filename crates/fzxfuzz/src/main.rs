@@ -77,6 +77,7 @@ fn main() {
     let aqt = opt(&args, "--aqt")
         .unwrap_or_else(|| "third_party/AFLplusplus/afl-qemu-trace".into());
     let entrypoint = opt(&args, "--entrypoint");
+    let persist = opt(&args, "--persistent"); // qemuafl persistent-loop addr (fallback)
 
     // Guest environment passed cleanly to afl-qemu-trace via ForkserverExecutorBuilder.
     let mut guest = format!("LD_PRELOAD=/lib/liboracle.so,ORACLE_MODE={mode}");
@@ -164,13 +165,21 @@ fn main() {
         .env("AFL_INST_LIBS", "1")
         .env("AFL_MAP_SIZE", MAP_SIZE.to_string())
         .debug_child(false)
-        .is_persistent(false)
+        .is_persistent(persist.is_some())
         .timeout(Duration::from_millis(hang))
         .shmem_provider(&mut shmem_provider);
 
     if let Some(ref ep) = entrypoint {
-        eprintln!("[fzxfuzz] deferred forkserver AFL_ENTRYPOINT={ep}");
-        builder = builder.env("AFL_ENTRYPOINT", ep).is_deferred_frksrv(true);
+        eprintln!("[fzxfuzz] qemuafl deferred fork at AFL_ENTRYPOINT={ep}");
+        // qemuafl relocates the fork snapshot itself and still speaks the NORMAL
+        // forkserver handshake -- do NOT set .is_deferred_frksrv(true) here.
+        builder = builder.env("AFL_ENTRYPOINT", ep);
+    }
+    if let Some(ref pa) = persist {
+        eprintln!("[fzxfuzz] qemuafl persistent loop at {pa}");
+        builder = builder
+            .env("AFL_QEMU_PERSISTENT_ADDR", pa)
+            .env("AFL_QEMU_PERSISTENT_GPR", "1");
     }
 
     let mut executor = builder

@@ -91,7 +91,7 @@ TOK_FLAG=""; [ -s "$OUT/tokens.txt" ] && TOK_FLAG="--tokens $OUT/tokens.txt"
 # Stage 4: Fresh-process triage, dedup, minimization, reachability split
 # shellcheck disable=SC2086
 "$FT" triage --out "$OUT" --target "$TARGET" --rootfs "$ROOTFS" \
-    --mode "$MODE" --aqt "$AQT" $DF \
+    --mode "$MODE" --aqt "$AQT" $DF --scout "$OUT/scout_profile.json" \
     --findings "$OUT/findings" --auth-label "$AUTH_LABEL"
 
 # Metrics assembly (Section 4 contract)

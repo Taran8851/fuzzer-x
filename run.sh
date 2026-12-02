@@ -153,11 +153,13 @@ echo "=== [5/6] NOVEL campaign (${TIME}s, config co-fuzzing seam ON) ==="
 echo "=== [6/6] triage + evidence + metrics ==="
 # shellcheck disable=SC2086
 "$FT" triage --out "$RUN_DIR/out_novel" --target "$TARGET" --rootfs "$ROOTFS" \
-    --mode novel --aqt "$AQT" $DF --findings "$RUN_DIR/findings" --auth-label "$AUTH"
+    --mode novel --aqt "$AQT" $DF --scout "$RUN_DIR/scout_profile.json" \
+    --findings "$RUN_DIR/findings" --auth-label "$AUTH"
 # Also triage baseline for fair finding-depth comparison
 # shellcheck disable=SC2086
 "$FT" triage --out "$RUN_DIR/out_baseline" --target "$TARGET" --rootfs "$ROOTFS" \
-    --mode baseline --aqt "$AQT" $DF --findings "$RUN_DIR/findings_baseline" --auth-label "$AUTH" || true
+    --mode baseline --aqt "$AQT" $DF --scout "$RUN_DIR/scout_profile.json" \
+    --findings "$RUN_DIR/findings_baseline" --auth-label "$AUTH" || true
 
 # shellcheck disable=SC2086
 "$FT" metrics --mode novel --baseline "$RUN_DIR/out_baseline" --novel "$RUN_DIR/out_novel" $AFL_FLAG \

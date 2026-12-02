@@ -276,23 +276,27 @@ int nanosleep(const struct timespec *req, struct timespec *rem) {
 /*  (B) ORACLES: COMMAND INJECTION (CWE-78) & PATH TRAVERSAL (CWE-22)      */
 /* ----------------------------------------------------------------------- */
 
+/* Real command-injection separators only. Excludes bare '&', '<', '>', '\n'
+ * (normal in HTTP query strings / CRLF) which otherwise false-fire whenever
+ * a benign value reaches a shell sink. */
 static int tainted_shell(const char *s) {
     if (!s || g_input_len == 0) return 0;
-    const char *meta = ";|&$`><\n";
-    if (!s[strcspn(s, meta)]) return 0;
-    for (const char *p = s; *p; p++) {
-        if (strchr(meta, *p)) {
-            char win[5] = {0};
-            int k = 0;
-            for (const char *q = p; *q && k < 4; q++, k++) win[k] = *q;
-            if (k >= 2 && my_memmem(g_input, g_input_len, win, (size_t)k))
+    static const char *seps[] = { "$(", "&&", "||", "${", ";", "|", "`", NULL };
+    for (int i = 0; seps[i]; i++) {
+        const char *tok = seps[i];
+        size_t tl = strlen(tok);
+        const char *at = strstr(s, tok);
+        if (!at) continue;
+        /* Separator + one context byte must be traceable to attacker input */
+        char win[4] = {0};
+        size_t k = 0;
+        for (const char *q = at; *q && k < tl + 1 && k < 3; q++, k++) win[k] = *q;
+        if (k >= tl && my_memmem(g_input, g_input_len, win, k))
+            return 1;
+        if (at > s && tl == 1) {
+            char prev[3] = { at[-1], at[0], 0 };
+            if (my_memmem(g_input, g_input_len, prev, 2))
                 return 1;
-            /* Also match a 2-byte window ending at *p (e.g. "x;" at end) */
-            if (p > s) {
-                char prev[3] = { p[-1], p[0], 0 };
-                if (my_memmem(g_input, g_input_len, prev, 2))
-                    return 1;
-            }
         }
     }
     return 0;

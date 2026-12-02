@@ -268,6 +268,8 @@ pub fn run(args: &[String]) -> i32 {
     let mut imports: Vec<String> = Vec::new();
     let mut rodata_off = 0usize;
     let mut rodata_size = 0usize;
+    let mut text_lo: u64 = 0;
+    let mut text_hi: u64 = 0;
     let mut float_abi = "n/a";
 
     if ei_class == 1 {
@@ -340,6 +342,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             let s = e_shoff + i * e_shentsize;
             let sh_type = u32e(&b, s + 4, le);
+            let sh_addr = u32e(&b, s + 12, le) as u64;
             let sh_offset = u32e(&b, s + 16, le) as usize;
             let sh_size = u32e(&b, s + 20, le) as usize;
             let sh_link = u32e(&b, s + 24, le) as usize;
@@ -367,7 +370,10 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             let sname = sh_name(i);
-            if sname == ".rodata" {
+            if sname == ".text" {
+                text_lo = sh_addr;
+                text_hi = sh_addr.saturating_add(sh_size as u64);
+            } else if sname == ".rodata" {
                 rodata_off = sh_offset;
                 rodata_size = sh_size;
             } else if sname == ".ARM.attributes" && sh_offset + sh_size <= b.len() {
@@ -457,9 +463,11 @@ pub fn run(args: &[String]) -> i32 {
         .collect::<Vec<_>>()
         .join(",");
 
+    let is_pie = e_type == 3;
     let json = format!(
         "{{\"target\":{},\"arch\":{{\"name\":{},\"class\":{},\"endian\":{},\"machine\":\"0x{:x}\",\
-         \"is_arm\":{},\"float_abi\":{},\"type\":{},\"interp\":{}}},\"needed\":[{}],\
+         \"is_arm\":{},\"float_abi\":{},\"type\":{},\"is_pie\":{},\"interp\":{}}},\
+         \"text_lo\":\"0x{:x}\",\"text_hi\":\"0x{:x}\",\"needed\":[{}],\
          \"imports\":{{\"count\":{},\"names\":[{}]}},\"flagged\":[{}],\
          \"goform_endpoints_count\":{},\"rodata_clusters\":[{}]}}",
         q(&target),
@@ -470,7 +478,10 @@ pub fn run(args: &[String]) -> i32 {
         is_arm,
         q(float_abi),
         q(type_str),
+        is_pie,
         q(&interp),
+        text_lo,
+        text_hi,
         needed_json,
         imports.len(),
         imports_json,
