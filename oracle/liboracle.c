@@ -49,6 +49,8 @@
 #include <sys/socket.h>
 #include <net/if.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <ucontext.h>
 
 /* We deliberately avoid dlsym()/RTLD_NEXT: the Tenda rootfs splits dlsym into
@@ -75,7 +77,11 @@ static void *my_memmem(const void *h, size_t hn, const void *n, size_t nn) {
 /* ----------------------------------------------------------------------- */
 
 static int   g_novel      = 0;        /* 1 = NOVEL (config seam live)       */
+static int   g_dbg        = 0;        /* ORACLE_DEBUG: trace fd choreography */
 static volatile sig_atomic_t g_fired = 0;  /* an oracle already reported     */
+
+/* async-signal-safe-ish debug line to stderr */
+#define DBG(...) do { if (g_dbg) { char _b[160]; int _n = snprintf(_b, sizeof _b, __VA_ARGS__); if (_n > 0) { ssize_t _w = write(2, _b, (size_t)_n); (void)_w; } } } while (0)
 
 /* Last bytes the target consumed as its request -- used by the CMD_INJECTION
  * oracle to confirm the shell string is attacker-derived. Captured by the
@@ -133,7 +139,10 @@ static unsigned char g_prefix[256];
 static size_t        g_prefix_len = 0;
 static size_t        g_key_seen   = 0;  /* i-th distinct getter call */
 
+static void slurp_input(void);   /* fwd decl: lazy per-exec input read */
+
 static const char *lookup_cfg(const char *name) {
+    slurp_input();   /* ensure the NOVEL config prefix is peeled first */
     if (!name) return NULL;
     for (int i = 0; i < g_cfg_n; i++) {
         if (strcmp(name, g_cfg[i].key) == 0) {
@@ -310,14 +319,23 @@ static void crash_handler(int sig, siginfo_t *si, void *ucv) {
  * getting desock exactly right.
  */
 static int   g_desock    = 0;
-static int   g_payload_fd = -1;   /* read-end of pipe holding the payload   */
-static int   g_accepted   = 0;    /* serve exactly one connection, then end */
-static int   g_http_fd    = -1;   /* the accepted HTTP connection fd         */
-static unsigned char g_is_client[1024]; /* fds we let connect() "succeed" on */
+static int   g_accepted  = 0;     /* serve exactly one connection, then end  */
+static int   g_conn_fd   = -1;    /* the accepted connection fd (payload)     */
+static unsigned char g_is_client[1024]; /* fds connect() "succeeded" on -> EOF */
+static int   g_peer[1024];        /* socketpair peer for each socket() we gave*/
+static unsigned char g_pl[INCAP]; /* the HTTP payload bytes to serve          */
+static size_t g_pl_len = 0;
 
 /* Slurp all of stdin once; in NOVEL peel [cfg_len:2 BE][cfg], rest=payload.
  * Load payload into a pipe so even non-hooked reads on the desock fd work. */
+static int g_slurped = 0;
+/* Read the per-exec input. MUST run post-fork (lazily, from the request path),
+ * not in the constructor: under the AFL/LibAFL forkserver the constructor runs
+ * once before the fork point, so a constructor-time slurp would pin every exec
+ * to the first input. Guarded so it runs once per child. */
 static void slurp_input(void) {
+    if (g_slurped || !g_desock) return;  /* httpd desock path only */
+    g_slurped = 1;
     static unsigned char raw[INCAP];
     size_t total = 0; ssize_t r;
     while (total < sizeof(raw) &&
@@ -337,29 +355,19 @@ static void slurp_input(void) {
     }
     capture_input(payload, plen);   /* taint source for CMD_INJECTION */
 
-    if (g_desock) {
-        int pfd[2];
-        if (pipe(pfd) == 0) {
-            size_t off = 0;
-            while (off < plen) {
-                ssize_t w = write(pfd[1], payload + off, plen - off);
-                if (w <= 0) break; off += (size_t)w;
-            }
-            close(pfd[1]);           /* EOF after payload */
-            g_payload_fd = pfd[0];
-        }
-    }
+    /* Stash the payload bytes; listen() writes them into the listen socket's
+     * peer so the connection fd (and any dup of it) genuinely reads them. */
+    if (plen > sizeof(g_pl)) plen = sizeof(g_pl);
+    memcpy(g_pl, payload, plen);
+    g_pl_len = plen;
+    DBG("[oracle] slurp: payload=%zu bytes (novel prefix=%zu)\n", g_pl_len, g_prefix_len);
 }
 
 ssize_t read(int fd, void *buf, size_t n) {
-    if (g_desock) {
-        if (fd == g_http_fd && g_payload_fd >= 0)   /* HTTP request -> payload */
-            return sys_read(g_payload_fd, buf, n);
-        if (fd >= 0 && fd < 1024 && g_is_client[fd])/* IPC client reply -> EOF */
-            return 0;
-    }
-    ssize_t r = sys_read(fd, buf, n);               /* stdin / normal read */
-    if (r > 0) capture_input(buf, (size_t)r);       /* taint source */
+    if (g_desock && fd >= 0 && fd < 1024 && g_is_client[fd])
+        return 0;                                   /* IPC reply -> EOF */
+    ssize_t r = sys_read(fd, buf, n);               /* the payload-backed */
+    if (r > 0) capture_input(buf, (size_t)r);       /* socket reads bytes here */
     return r;
 }
 ssize_t recv(int fd, void *buf, size_t n, int flags) {
@@ -372,28 +380,75 @@ ssize_t recv(int fd, void *buf, size_t n, int flags) {
  * overrides are never exercised by the stdin-reading dummy_parser. */
 /* Real socketpair fd so IPC clients (cfm, cloud, ...) can be written to and
  * read from without SIGPIPE; the HTTP request is delivered only via accept(). */
+/* Hand back a real connected socketpair end; remember its peer so listen()
+ * can push the payload into it. The empty peer lets IPC clients be read/
+ * written without SIGPIPE. */
 int socket(int dom, int type, int proto) {
     (void)dom; (void)type; (void)proto;
     int sp[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) { close(sp[1]); return sp[0]; }
-    return dup(g_payload_fd >= 0 ? g_payload_fd : 0);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) {
+        if (sp[0] >= 0 && sp[0] < 1024) g_peer[sp[0]] = sp[1];
+        DBG("[oracle] socket -> fd %d (peer %d)\n", sp[0], sp[1]);
+        return sp[0];
+    }
+    return -1;
 }
 int bind(int s, const struct sockaddr *a, socklen_t l) { (void)s;(void)a;(void)l; return 0; }
-int listen(int s, int b)                      { (void)s;(void)b; return 0; }
+/* The listening socket: make it readable EXACTLY ONCE (one trigger byte into
+ * its peer) so httpd's select fires a single accept, but the listen fd carries
+ * no payload -- the payload rides the connection socket accept() hands back. */
+int listen(int s, int b) {
+    (void)b;
+    slurp_input();
+    if (s >= 0 && s < 1024 && g_peer[s] >= 0) {
+        char t = '!';
+        ssize_t w = write(g_peer[s], &t, 1);
+        (void)w;
+        DBG("[oracle] listen(%d): armed one accept\n", s);
+    }
+    return 0;
+}
 int setsockopt(int s,int lv,int o,const void*v,socklen_t l){(void)s;(void)lv;(void)o;(void)v;(void)l;return 0;}
 /* Let any outbound IPC connect() "succeed"; reads on it then return EOF so
  * httpd treats the config daemon as present-but-silent instead of exiting. */
 int connect(int s, const struct sockaddr *a, socklen_t l) {
     (void)a; (void)l;
     if (s >= 0 && s < 1024) g_is_client[s] = 1;
+    DBG("[oracle] connect(%d) -> faked ok (client)\n", s);
     return 0;
 }
+/* First accept: drain the listen trigger (so it stops being "readable" and
+ * httpd stops re-accepting), then return a FRESH socketpair carrying the fuzz
+ * payload + EOF. Later accepts report "no pending connection". */
 int accept(int s, struct sockaddr *a, socklen_t *l) {
-    (void)s; (void)a; (void)l;
-    if (g_accepted) _exit(0);     /* one connection per exec, then end */
+    (void)a; (void)l;
+    if (g_accepted) { errno = EAGAIN; return -1; }
+    slurp_input();
     g_accepted = 1;
-    g_http_fd = dup(g_payload_fd >= 0 ? g_payload_fd : 0);
-    return g_http_fd;
+    char drain[8];
+    (void)sys_read(s, drain, sizeof drain);   /* consume the trigger byte */
+    int cp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, cp) != 0) { errno = EAGAIN; return -1; }
+    size_t off = 0;
+    while (off < g_pl_len) {
+        ssize_t w = write(cp[1], g_pl + off, g_pl_len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    close(cp[1]);                 /* request bytes then EOF on the conn */
+    g_conn_fd = cp[0];
+    DBG("[oracle] accept(%d) -> conn fd %d (%zu payload bytes)\n", s, cp[0], g_pl_len);
+    return cp[0];
+}
+/* When httpd closes the connection it has finished the request: end this exec
+ * so the fuzzer moves on (the process must terminate per input). */
+int close(int fd) {
+    int r = (int)syscall(SYS_close, fd);
+    if (g_accepted && fd == g_conn_fd) {
+        DBG("[oracle] close(conn fd %d) -> request served, exit\n", fd);
+        _exit(0);
+    }
+    return r;
 }
 
 /* Network-interface queries: httpd spins in a retry loop until br0 has an IP
@@ -438,6 +493,8 @@ static void oracle_init(void) {
     const char *mode = getenv("ORACLE_MODE");
     g_novel  = (mode && strcmp(mode, "novel") == 0);
     g_desock = (getenv("ORACLE_DESOCK") != NULL);
+    g_dbg    = (getenv("ORACLE_DEBUG") != NULL);
+    for (int i = 0; i < 1024; i++) g_peer[i] = -1;
 
     /* Install crash oracle (SA_SIGINFO for the faulting PC/addr). */
     struct sigaction sa; memset(&sa, 0, sizeof(sa));
@@ -451,7 +508,6 @@ static void oracle_init(void) {
      * do not take ownership of stdin (the target reads it directly). */
     if (getenv("ORACLE_STDIN_TARGET")) return;
 
-    /* httpd path: own the input so the NOVEL config prefix can be peeled and
-     * the payload served to the desocketed socket. */
-    if (g_desock || g_novel) slurp_input();
+    /* NB: do NOT slurp here -- the constructor is pre-fork. slurp_input() is
+     * called lazily from the request path (lookup_cfg/listen/accept). */
 }

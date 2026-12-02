@@ -13,3 +13,5 @@
 # vendored engine + toolchain (large; re-fetched by build.sh) — keep out of git
 /third_party/
 /target/
+/seeds_httpd
+/findings_httpd

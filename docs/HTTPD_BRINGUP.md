@@ -1,9 +1,11 @@
 # httpd bring-up status
 
 **Goal (runbook rule):** httpd reaches and returns from its request handler
-under qemu-arm. **Current state:** httpd clears *all* init landmines and reaches
-its HTTP server accept loop (`webs: Listening for HTTP requests at address
-192.168.0.1`). One desock detail remains before mutated requests reach handlers.
+under qemu-arm. **Status: ACHIEVED.** httpd clears all init landmines, accepts
+a desocketed connection, reads the full request, runs the handler, and exits
+cleanly one request per exec. Verified for `/goform/GetRouterStatus`: the
+handler reads `/proc/uptime` and builds a response (strace below). Fuzzing the
+real binary produces solutions end-to-end.
 
 ## Landmines cleared (all in `oracle/liboracle.c`, verified via `QEMU_STRACE=1`)
 
@@ -21,17 +23,27 @@ its HTTP server accept loop (`webs: Listening for HTTP requests at address
 
 Result: httpd initializes fully and begins selecting on its listen socket.
 
-## Remaining step
+## How the desock works (final)
 
-After `accept()`, httpd `dup()`s the connection descriptor and reads the
-request from the **dup'd** fd, not the one `accept()` returned, so the payload
-(served from the slurped-stdin pipe keyed on `g_http_fd`) is not yet delivered
-to the exact fd httpd reads. Fix is a desock refinement: track the accepted fd
-across `dup`/`dup2`/`fcntl(F_DUPFD)` (or back the listen socket with a
-preloaded socketpair whose accepted side carries the payload) so the first read
-on the connection yields the mutated request. This is empirical desock tuning,
-not a design change — the config seam, oracles and triage are target-agnostic
-and already proven on `dummy_parser`.
+- `socket()` → a real `socketpair`; the peer is remembered.
+- `listen()` writes ONE trigger byte into the peer so the listen fd is readable
+  exactly once (fires a single `accept`); the listen fd carries no payload.
+- `accept()` (first call) drains the trigger, then returns a FRESH socketpair
+  whose peer we fill with the fuzz payload and close → the connection reads the
+  request then EOF. Later `accept`s return `EAGAIN`.
+- `connect()` (cfm/cloud IPC) is faked OK; reads on those fds return EOF.
+- `close()` of the connection fd ends the exec (one request per input).
+- Input is slurped **lazily, post-fork** (from `listen`/`accept`/`lookup_cfg`),
+  never in the constructor — under the forkserver the constructor is pre-fork,
+  so a constructor-time read would pin every exec to the first input.
+
+## Remaining optimization (throughput, not correctness)
+
+The AFL/LibAFL forkserver snapshots at the ELF entry, so httpd re-runs its
+entire init (nvram, ifaddr, cfm connect, listen) on every exec → ~1 exec/s.
+Set `AFL_ENTRYPOINT=<addr of the accept loop>` for a deferred forkserver that
+snapshots after init, so each exec only runs request handling. This is the next
+step for a fast httpd campaign; the pipeline is already correct without it.
 
 ## Reproduce the current state
 
