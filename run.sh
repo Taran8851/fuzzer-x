@@ -91,9 +91,9 @@ fi
 }
 
 case "$TARGET_SEL" in
-  dummy) TARGET="$HERE/test_target/dummy_parser"; DF="";         HANG_FLAG="--hang 250";  AUTH="pre-auth";         PERSIST="";;
-  httpd) TARGET="$ROOTFS/bin/httpd";              DF="--desock"; HANG_FLAG="--hang 2000"; AUTH="pre-auth-if-session"; PERSIST="${PERSIST_ADDR:-0x1bc70}";;
-  *)     TARGET="$TARGET_SEL";                    DF="";         HANG_FLAG="--hang 2000"; AUTH="pre-auth";         PERSIST="${PERSIST_ADDR:-}";;
+  dummy) TARGET="$HERE/test_target/dummy_parser"; DF="";         HANG_FLAG="--hang 250";  AUTH="pre-auth";            PERSIST="";;
+  httpd) TARGET="$ROOTFS/bin/httpd";              DF="--desock"; HANG_FLAG="--hang 2000"; AUTH="pre-auth-if-session"; PERSIST="${PERSIST_ADDR:-}";;
+  *)     TARGET="$TARGET_SEL";                    DF="";         HANG_FLAG="--hang 2000"; AUTH="pre-auth";            PERSIST="${PERSIST_ADDR:-}";;
 esac
 
 # Create a unique per-run output directory accumulating every artifact together

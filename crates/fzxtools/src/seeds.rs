@@ -1,10 +1,13 @@
-//! `fzxtools seeds` -- derive seeds OFFLINE from the firmware image (C4):
-//! endpoint paths baked into httpd + /goform paths and form-field names from
-//! the shipped web UI. NOVEL seeds carry the fixed 16-byte config-control prefix
-//! `[16 zero bytes | HTTP payload]` consumed by liboracle's co-fuzzing seam.
+//! `fzxtools seeds` -- derive structure-aware HTTP seeds OFFLINE from the firmware image (C4):
+//! - Mines all `goform/<name>` endpoints from `httpd` and `webroot_ro/`.
+//! - Pairs each endpoint with the actual form/query parameter names found in the
+//!   same `webroot_ro/` HTML/JS file (`name="..."`, `<ident>=`, `"<ident>":`).
+//! - Emits `Content-Type: application/x-www-form-urlencoded` on POST seeds so
+//!   GoAhead `httpd` parses POST body parameters into `websGetVar()`.
+//! - NOVEL seeds carry the fixed 16-byte config-control prefix `[16 zero bytes | HTTP payload]`.
 
 use crate::util::{flag, req, walk};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -32,7 +35,54 @@ fn scan_goform(buf: &[u8], out: &mut BTreeSet<String>) {
     }
 }
 
+fn is_valid_param(s: &str) -> bool {
+    if s.len() < 2 || s.len() > 28 {
+        return false;
+    }
+    let first = s.as_bytes()[0];
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    !matches!(
+        s,
+        "var"
+            | "function"
+            | "return"
+            | "true"
+            | "false"
+            | "null"
+            | "http"
+            | "https"
+            | "type"
+            | "class"
+            | "style"
+            | "href"
+            | "src"
+            | "id"
+            | "name"
+            | "value"
+            | "width"
+            | "height"
+            | "charset"
+            | "content"
+            | "rel"
+            | "lang"
+            | "text"
+            | "data"
+            | "html"
+            | "body"
+            | "head"
+    )
+}
+
+/// Extract form/query parameter names from HTML/JS files:
+/// - `name="param"` / `name='param'`
+/// - `"param=` / `&param=` (JS POST/query string builders like `subData = "dhcpEn=" + ... + "&startIp="`)
 fn scan_fields(buf: &[u8], out: &mut BTreeSet<String>) {
+    // Pattern 1: name="foo" or name='foo'
     for pat in [b"name=\"".as_slice(), b"name='".as_slice()] {
         let mut i = 0;
         while i + pat.len() <= buf.len() {
@@ -42,15 +92,43 @@ fn scan_fields(buf: &[u8], out: &mut BTreeSet<String>) {
                 while j < buf.len() && (buf[j].is_ascii_alphanumeric() || buf[j] == b'_') {
                     j += 1;
                 }
-                if j > start && j - start <= 24 {
+                if j > start {
                     if let Ok(s) = std::str::from_utf8(&buf[start..j]) {
-                        out.insert(s.to_string());
+                        if is_valid_param(s) {
+                            out.insert(s.to_string());
+                        }
                     }
                 }
                 i = j;
             } else {
                 i += 1;
             }
+        }
+    }
+    // Pattern 2: `"foo=` or `'foo=` or `&foo=` or `?foo=`
+    let mut i = 0;
+    while i + 3 < buf.len() {
+        let c = buf[i];
+        if c == b'"' || c == b'\'' || c == b'&' || c == b'?' {
+            let start = i + 1;
+            let mut j = start;
+            while j < buf.len() && (buf[j].is_ascii_alphanumeric() || buf[j] == b'_') {
+                j += 1;
+            }
+            if j > start && j < buf.len() && buf[j] == b'=' {
+                // Reject `==` comparisons
+                let next_eq = j + 1 < buf.len() && buf[j + 1] == b'=';
+                if !next_eq {
+                    if let Ok(s) = std::str::from_utf8(&buf[start..j]) {
+                        if is_valid_param(s) {
+                            out.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
         }
     }
 }
@@ -90,29 +168,44 @@ pub fn run(args: &[String]) -> i32 {
 
     let rootfs = req(args, "--rootfs");
     let mut paths = BTreeSet::new();
-    let mut fields = BTreeSet::new();
+    let mut global_fields = BTreeSet::new();
+    let mut per_endpoint_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     let httpd = Path::new(&rootfs).join("bin").join("httpd");
     if let Ok(b) = fs::read(&httpd) {
         scan_goform(&b, &mut paths);
     }
+
     let webroot = Path::new(&rootfs).join("webroot_ro");
     let mut files = Vec::new();
     walk(&webroot, &mut files);
     for f in files {
-        if let Ok(b) = fs::read(&f) {
-            scan_goform(&b, &mut paths);
-            scan_fields(&b, &mut fields);
+        let Ok(b) = fs::read(&f) else { continue };
+        let mut file_paths = BTreeSet::new();
+        let mut file_fields = BTreeSet::new();
+        scan_goform(&b, &mut file_paths);
+        scan_fields(&b, &mut file_fields);
+        for fp in &file_paths {
+            paths.insert(fp.clone());
+            let entry = per_endpoint_fields.entry(fp.clone()).or_default();
+            for fld in &file_fields {
+                entry.insert(fld.clone());
+            }
+        }
+        for fld in file_fields {
+            global_fields.insert(fld);
         }
     }
+
     if paths.is_empty() {
         paths.insert("/goform/getProduct".to_string());
     }
-    let fields: Vec<String> = fields.into_iter().take(6).collect();
-    let body = if fields.is_empty() {
+
+    let fallback_fields: Vec<String> = global_fields.iter().take(6).cloned().collect();
+    let fallback_body = if fallback_fields.is_empty() {
         "a=1".to_string()
     } else {
-        fields
+        fallback_fields
             .iter()
             .map(|k| format!("{k}=1"))
             .collect::<Vec<_>>()
@@ -121,9 +214,20 @@ pub fn run(args: &[String]) -> i32 {
 
     let mut n = 0;
     for p in &paths {
-        let get = format!("GET {p} HTTP/1.1\r\nHost: 192.168.0.1\r\n\r\n");
+        let body = match per_endpoint_fields.get(p) {
+            Some(fset) if !fset.is_empty() => fset
+                .iter()
+                .take(12)
+                .map(|k| format!("{k}=1"))
+                .collect::<Vec<_>>()
+                .join("&"),
+            _ => fallback_body.clone(),
+        };
+        let get = format!("GET {p}?{body} HTTP/1.1\r\nHost: 192.168.0.1\r\n\r\n");
         let post = format!(
-            "POST {p} HTTP/1.1\r\nHost: 192.168.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            "POST {p} HTTP/1.1\r\nHost: 192.168.0.1\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -134,9 +238,10 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     println!(
-        "[seeds] {n} seeds from {} endpoints, {} fields -> {out} (novel={novel})",
+        "[seeds] {n} seeds from {} endpoints, {} paired endpoints, {} total fields -> {out} (novel={novel})",
         paths.len(),
-        fields.len()
+        per_endpoint_fields.len(),
+        global_fields.len()
     );
     0
 }
