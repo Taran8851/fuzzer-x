@@ -18,17 +18,18 @@ use libafl::{
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::BytesInput,
     monitors::SimpleMonitor,
-    mutators::{havoc_mutations, StdScheduledMutator},
+    mutators::{havoc_mutations, tokens_mutations, StdScheduledMutator, Tokens},
     observers::{ConstMapObserver, HitcountsMapObserver, TimeObserver},
     schedulers::QueueScheduler,
     stages::mutational::StdMutationalStage,
     state::{HasCorpus, HasExecutions, HasSolutions, StdState},
+    HasMetadata,
 };
 use libafl_bolts::{
     current_nanos,
     rands::StdRand,
     shmem::{ShMem, ShMemProvider, UnixShMemProvider},
-    tuples::tuple_list,
+    tuples::{tuple_list, Merge},
     AsSliceMut,
 };
 
@@ -69,6 +70,14 @@ fn main() {
     // liboracle.so feeds the scheduler (the whole point of the novel seam).
     std::env::set_var("AFL_INST_LIBS", "1");
     std::env::set_var("AFL_MAP_SIZE", MAP_SIZE.to_string());
+    // Deferred forkserver: snapshot AFTER httpd's (slow) init at the top of its
+    // serve loop, so each exec only runs request handling. The address is
+    // httpd's PC right after listen() returns (liboracle logs it under
+    // ORACLE_DEBUG); huge throughput win on the real daemon.
+    if let Some(ep) = opt(&args, "--entrypoint") {
+        std::env::set_var("AFL_ENTRYPOINT", &ep);
+        eprintln!("[fzxfuzz] deferred forkserver AFL_ENTRYPOINT={ep}");
+    }
 
     std::fs::create_dir_all(&out).ok();
     let queue_dir = PathBuf::from(&out).join("queue");
@@ -100,6 +109,24 @@ fn main() {
     )
     .unwrap();
 
+    // Structure-aware mutation: load an AFL-style token dictionary (real
+    // endpoint paths + field names mined from the firmware) so havoc splices
+    // in meaningful tokens and reaches /goform handlers faster. One token per
+    // line in the --tokens file; '#' comments ignored.
+    if let Some(tp) = opt(&args, "--tokens") {
+        let mut toks = Tokens::new();
+        let mut n = 0usize;
+        if let Ok(txt) = std::fs::read_to_string(&tp) {
+            for line in txt.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') { continue; }
+                if toks.add_token(&t.as_bytes().to_vec()) { n += 1; }
+            }
+        }
+        let _ = state.add_metadata(toks);
+        eprintln!("[fzxfuzz] loaded {n} structure tokens from {tp}");
+    }
+
     let scheduler = QueueScheduler::new();
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
@@ -125,7 +152,7 @@ fn main() {
             });
     }
 
-    let mutator = StdScheduledMutator::new(havoc_mutations());
+    let mutator = StdScheduledMutator::new(havoc_mutations().merge(tokens_mutations()));
     let mut stages = tuple_list!(StdMutationalStage::new(mutator));
 
     // --- time-bounded loop (fair equal-time baseline vs novel) ---
