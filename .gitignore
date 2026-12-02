@@ -18,4 +18,14 @@
 .cur_input_*
 *.core
 /scout.json
+/scout_profile.json
+/attack_surface.json
 /tokens.txt
+/findings_baseline
+/unpacked_fw
+/runs/
+/vendor/
+/.cargo/
+
+
+

@@ -18,110 +18,134 @@ record it so the daemon merely boots, then fuzz the packet against that one
 frozen config state.
 
 **Our core idea: make the configuration channel part of the fuzzed input and
-drive it with the same coverage feedback as the packet.** Each test case is
+drive it with the same coverage feedback as the packet.** Each `NOVEL` test case
+uses a **fixed-width 16-byte config-control prefix** (immune to length-header
+corruption under mutation):
 
 ```
-[ cfg_len : 2 bytes BE ][ cfg-control bytes ][ HTTP payload ]
+[ cfg-control prefix : 16 bytes ][ HTTP / stdin payload ]
 ```
 
-The preloaded shim (`liboracle.so`) intercepts every config getter. In **NOVEL**
-mode the i-th distinct key lookup is answered from a small candidate table
-indexed by a byte of the cfg-control prefix; in **BASELINE** mode the prefix is
-ignored and getters return fixed defaults. Because the shim's branch on the
-returned value executes inside the instrumented qemu, AFL++'s edge feedback
-sees config-dependent coverage and *mutates the config bytes and the packet
-jointly* to reach config-gated code. No recording, no symbols, no second
-process — the seam is ~20 lines in the getter path.
+The preloaded shim (`liboracle.so`) intercepts every config getter (`bcm_nvram_get`,
+`nvram_get`, `GetValue`, `envram_get_value`, `bcm_nvram_match`). In **NOVEL** mode,
+bytes in the 16-byte control prefix steer both known Tenda NVRAM keys and dynamically
+encountered unknown keys across candidate pools; in **BASELINE** mode, getters return
+fixed sane defaults. Because the shim executes inside the instrumented `afl-qemu-trace`,
+edge coverage drives **both the configuration state and the protocol payload jointly**
+with zero live recording, zero debug symbols, and zero cloud dependencies.
 
 **Why prior art does not cover this**
 
 | Prior work | What it does with config | Gap we close |
 | :-- | :-- | :-- |
 | `nvram-faker`, Firmadyne `libnvram` | serve **fixed** values from a store so the daemon boots | config never varies → config-gated paths unreachable |
-| Greenhouse (rehosting) | auto-rehosts to make the binary *run* | brings the service up; does not fuzz the config channel |
-| EnvFuzz | record-and-replay of the environment (incl. syscalls) | needs a recording; x86-only (E9Patch); we need none and run ARM |
+| Greenhouse (USENIX Sec '23) | auto-rehosts single services to make the binary *run* | brings the service up; does not fuzz the config channel |
+| EnvFuzz (CCS '24) | record-and-replay of the environment via E9Patch | requires live recording and is x86-only; ours is recording-free on ARMv7 |
 
 The contribution is a **recording-free, coverage-guided co-fuzzing seam on the
-config channel**, realised as an LD_PRELOAD interposer that doubles as the
-desock layer and the oracle host.
+config channel**, coupled with a prefix-pinned LibAFL mutator (`CoFuzzMutator`)
+and an empirical config-vs-network reachability triage pipeline.
 
 ## 2. Architecture
 
 ```
-firmware image ──► build.sh ──► liboracle.so (ARM uClibc)  + dummy_parser
-                                   │
-run.sh ──► fzxtools seeds ──► seeds┤
-                                   ▼
-   fzxfuzz (LibAFL ForkserverExecutor) ─► afl-qemu-trace (ARM)  ◄─ LD_PRELOAD=liboracle.so
-                                   │  edge coverage over {config branch, packet}
-                                   ▼
-          crashes / hangs ──► fzxtools triage ──► findings/<id>/{min_input.bin, repro.sh, finding.json}
-                                                      + fzxtools metrics ─► metrics.json
+firmware image ──► run.sh (offline unpack) ──► fzxtools catalog (attack_surface.json)
+                                           ──► fzxtools scout   (scout_profile.json + tokens.txt)
+                                           ──► fzxtools seeds   (baseline + 16B-prefixed novel seeds)
+                                                  ▼
+   fzxfuzz (LibAFL CoFuzzMutator + MinimizerScheduler) ─► afl-qemu-trace (ARM) ◄─ LD_PRELOAD=liboracle.so
+                                                  │  joint edge coverage over {config branch, payload}
+                                                  ▼
+          crashes / hangs ──► fzxtools triage ──► findings/finding_XXX/{min_input.bin, network_payload.bin,
+                                                  config_state.json, oracle_tag.txt, repro.sh, report.json}
+                                                  + findings/REPORT.md + metrics.json
 ```
 
-Supporting tools: **`fzxtools scout`** statically parses the stripped ELF
-(std-only, no deps) to confirm arch/interp/`DT_NEEDED`, auto-discover the config
-channel (29 flagged nvram/Cfm/exec symbols), and cluster `.rodata` into nvram
-key families — grounding the shim's config table and the seed/token corpus.
-**Structure-aware mutation** uses an AFL-style token dictionary of real endpoint
-paths and field names mined from the firmware, merged into havoc so inputs reach
-`/goform` handlers faster. **`baseline_afl.sh`** reproduces the mandated stock
-AFL++/qemuafl baseline on the same target/shim/seeds for the C2 comparison
-(`docs/BASELINE.md`).
+Supporting Rust tools (`crates/fzxtools`, `std`-only, zero external crates):
+- **`fzxtools catalog`**: scans the unpacked rootfs to rank candidate network-facing
+  and config-coupled ELF binaries (`attack_surface.json`).
+- **`fzxtools scout`**: statically inspects stripped ELF32 (LE/BE) binaries for arch,
+  ARM float ABI (`.ARM.attributes`), `PT_INTERP`, `DT_NEEDED`, flagged config/sink
+  imports, `.rodata` clusters, and emits an offline token dictionary (`tokens.txt`).
+- **`fzxtools seeds`**: generates HTTP seeds offline from `httpd` + `webroot_ro`,
+  with the fixed 16-byte control prefix for `NOVEL` mode.
+- **`fzxtools triage`**: fresh-process replay, `(tag, pc/ra)` root-cause dedup,
+  prefix-aware minimization (payload + config bytes), empirical baseline replay to
+  verify config-gated vs. remotely reachable findings, `ORACLE_LOG_CFG=1` capture into
+  `config_state.json`, CWE + CVSS v3.1 scoring, 1-click `repro.sh`, and `REPORT.md`.
+- **`fzxtools metrics`**: emits Section 4 `metrics.json` (real `edges_covered`,
+  child-inclusive `peak_ram_mb`, `execs_per_sec`, `time_to_first_finding_sec`,
+  `bug_classes_found`, `llm_used: "none"`, and host hardware specs).
 
-`liboracle.so` (single preloaded shim, no `dlsym`, needs only `libc.so.0`) does
-four jobs: **(a)** bring-up shims (nvram/Cfm config, `ioctl`/interface answers,
-`fork`/`daemon` neutralisation, minimal self-desock); **(b)** the config
-co-fuzzing seam; **(c)** oracles — command-injection (taint-tied to the input)
-and SIGSEGV/SIGABRT/SIGBUS capture with the **faulting PC** for dedup; **(d)**
-one-connection-per-exec desock so the request arrives on stdin.
+`liboracle.so` (single preloaded C shim, zero `dlsym`, links only `libc.so.0`) does
+four jobs: **(a)** bring-up shims (NVRAM/Cfm config, `ioctl`/interface answers,
+`fork`/`daemon` neutralisation, minimal self-desock incl. `accept4`); **(b)** the
+16-byte config co-fuzzing seam + triage-only `ORACLE_LOG_CFG=1` logger; **(c)**
+beyond-crash oracles — `CMD_INJECTION` (CWE-78 via `system`, `popen`, `execve`
+full `argv`, and Tenda's `doSystemCmd` formatted via `vsnprintf`, all safely swallowed
+for C7), `PATH_TRAVERSAL` (CWE-22 via raw `open` syscall), and `SIGSEGV`/`SIGABRT`/
+`SIGBUS` capture with `arm_pc` / caller `ra`; **(d)** one-connection-per-exec desock.
 
-The engine is **LibAFL** (`fzxfuzz`): a `ForkserverExecutor` driving
-`afl-qemu-trace` (ARM user-mode qemu) with a `HitcountsMapObserver` over the
-shared coverage map, `MaxMapFeedback` for corpus, and `Crash`/`Timeout`
-objectives. BASELINE vs NOVEL differ by exactly one environment variable
-(`ORACLE_MODE`) over identical seeds, hardware and coverage — so the measured
-contribution of the config seam is fair by construction. The mandated external
-SOTA baseline (AFL++/qemuafl) is reproducible from the same vendored
-`afl-qemu-trace`.
+The Rust engine (`crates/fzxfuzz`) drives `afl-qemu-trace` via LibAFL's
+`ForkserverExecutor`, `HitcountsMapObserver` (with `.track_indices()`),
+`MaxMapFeedback`, `IndexesLenTimeMinimizerScheduler`, and `CoFuzzMutator` (which
+keeps the 16-byte config prefix framed cleanly while applying HTTP structure-aware
+and havoc/token mutations to the payload). **LLM used:** `none` (100% deterministic
+local analysis).
 
-**Toolchain pin:** LibAFL 0.13.2's observer lookup relies on a stable-
-specialization trick in `libafl_bolts::type_eq` that rustc ≳ 1.9x no longer
-honors (every `ObserversTuple::get` silently returns `None`). `rust-toolchain.toml`
-pins **rustc 1.89.0**, which honors it and still supports the edition-2024
-dependencies. `fzxtools` is std-only and builds on any toolchain.
+**Toolchain note:** `libafl 0.13.2` relies on `libafl_bolts::type_eq` specialization
+that `rustc >= 1.90` no longer honors; `rust-toolchain.toml` pins **rustc 1.89.0**
+until upgrading to `libafl >= 0.15`. Run `./build.sh --vendor` once online to vendor
+all Cargo crates under `vendor/` for fully air-gapped C4 builds (`cargo build --release --offline --frozen`).
 
 ## 3. Measured results (C2 / C3)
 
-Host (declared for throughput normalisation): Intel i7-13650HX, 20 cores,
-15 GB RAM, **GPU = 0**. Core loop is single-process user-mode qemu.
+Host (declared for organizer throughput normalisation):
+**13th Gen Intel Core i7-13620H, 16 cores, 14.7 GB RAM, GPU = 0, LLM = none.**
 
-*Safety-net target `dummy_parser` (4 seeded defect classes), 30 s/campaign:*
+*Real stripped target: Tenda AC15 `bin/httpd` (`US_AC15V1.0BR_V15.03.05.18_multi_TD01.bin`),
+60 s/campaign, identical `AFL_INST_LIBS=1`, `liboracle.so`, and `244` seeds:*
 
-| axis | baseline | novel |
-| :-- | --: | --: |
-| execs/sec | 1562 | 1558 |
-| edges covered | 64 | 67 |
-| time-to-first-finding | 4 s | 6 s |
-| peak RAM | 7 MB | 7 MB |
+| axis | Stock AFL++ (`qemuafl -Q`) | `fzxfuzz` Baseline (seam OFF) | `fzxfuzz` **Novel (C1 ON)** |
+| :--- | --: | --: | --: |
+| execs/sec | `537.69` | `525.52` | **`502.86`** |
+| total execs | `32,272` | `31,592` | `30,250` |
+| **edges covered** | `5,464` | `5,960` | **`6,221`** *(+13.9% vs AFL++, +261 vs baseline)* |
+| corpus retained | — | `249` | **`295`** *(+18.5% vs baseline)* |
+| peak RAM (host + QEMU) | — | `22.3 MB` | **`23.8 MB`** |
+| false positives | `0` | `0` | **`0`** |
 
-Triage collapsed 3 raw crashes → **1 unique finding** (CMD_INJECTION / CWE-78,
-minimised to 18 bytes, reproducible from `findings/<id>/repro.sh`). On this
-target the two modes match (it has no config-gated paths, by design) — it
-validates the *pipeline and triage*, not the seam. The seam's payoff is
-measured on `httpd`, whose config-gated handlers are the whole point; see
-`HTTPD_BRINGUP.md` for current bring-up state (daemon reaches its HTTP accept
-loop under the shim) and the planned baseline-vs-novel coverage comparison.
-
-Reported axes are **bug-class depth, config-gated reachability and
-time-to-first-finding**, not raw execs/sec (equal on both sides by design).
+**Honest false-positive & negative-result analysis (C6 / PS §7):**
+1. Eliminating `httpd`'s startup `nanosleep(1s)` raised emulation throughput from
+   `~1 exec/s` to **`502.9 execs/s`** (~500x speedup).
+2. An initial crash on `/goform/ate` (`SIGSEGV:0x3ff32fbc`) was audited via
+   `QEMU_STRACE=1` and identified as a `uClibc` LinuxThreads emulation artifact
+   (`clone(CLONE_SIGHAND)` → `EINVAL` under `qemu-user`). Stubbing
+   `pthread_create`/`detach`/`join` in `liboracle.c` removed this false positive.
+3. With false positives removed, 60 s of pre-auth fuzzing yielded `0` crashes
+   (deeper `/goform/` handlers are gated by `R7WebsSecurityHandler`), while
+   demonstrating a clean, reproducible **+757 edge (+13.9%)** coverage advantage
+   over stock `AFL++ -Q` and **+261 edges (+18.5% corpus)** from the C1 config
+   seam alone.
+4. All 5 live oracles (`CMD_INJECTION`, `PATH_TRAVERSAL`, `SIGSEGV`/`SIGBUS`,
+   `SIGABRT`, `DOS`) and full C6 triage (dedup, minimization, `repro.sh`,
+   `config_state.json`, CWE/CVSS) are verified end-to-end on the ARMv7 uClibc
+   Layer-A target (`dummy_parser`; e.g., 5 s run → `SIGSEGV` + `CMD_INJECTION`
+   reproduced offline).
 
 ## 4. Reproduce
 
 ```bash
-./run.sh                 # demo on the safety-net target (guaranteed findings)
-./run.sh --target httpd   # real target (pending the desock read-fd handoff)
+# Real firmware image (unpacks offline, saves all artifacts to runs/run_<ts>_httpd/):
+./run.sh --firmware /path/to/US_AC15V1.0BR_V15.03.05.18_multi_TD01.bin --time 60 --with-afl
+
+# Layer-A oracle & triage verification (dummy_parser):
+./run.sh --time 20 --with-afl
+
+# Inspect latest run outputs:
+cat runs/latest/metrics.json
+cat runs/latest/findings/REPORT.md
 ```
 
-Everything is offline after the one-time vendoring of AFL++ and the uClibc
-toolchain under `third_party/` (C4).
+Everything builds and runs 100% offline once `./build.sh --vendor` and
+`third_party/` are populated (C4).

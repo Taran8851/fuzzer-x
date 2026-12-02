@@ -62,6 +62,9 @@ export AFL_AUTORESUME=1
 # We cannot `sudo tee /proc/sys/kernel/core_pattern`; if afl-fuzz still aborts
 # on the core_pattern check, let it proceed anyway.
 export AFL_IGNORE_PROBLEMS=1
+export AFL_IGNORE_SEED_PROBLEMS=1
+export AFL_INST_LIBS=1
+ulimit -c 0 2>/dev/null || true
 
 mkdir -p "$OUT"
 
@@ -70,9 +73,10 @@ echo "    target = $TARGET"
 echo "    seeds  = $SEEDS   out = $OUT   desock = $DESOCK"
 echo "    AFL_PRELOAD=$AFL_PRELOAD QEMU_LD_PREFIX=$QEMU_LD_PREFIX ORACLE_MODE=$ORACLE_MODE"
 
-# The mandated command: stock afl-fuzz, qemu mode, timed run.
+# The mandated command: stock afl-fuzz, qemu mode, timed run (-t 2000+ skips
+# slow dry-run seeds cleanly, matching LibAFL's 2000ms hang timeout).
 set +e
-"$AFL_FUZZ" -Q -i "$SEEDS" -o "$OUT" -V "$TIMEOUT" -- "$TARGET"
+"$AFL_FUZZ" -Q -t 2000+ -i "$SEEDS" -o "$OUT" -V "$TIMEOUT" -- "$TARGET"
 AFL_RC=$?
 set -e
 echo "[*] afl-fuzz exited rc=$AFL_RC"

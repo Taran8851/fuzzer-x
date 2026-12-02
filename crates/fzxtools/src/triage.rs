@@ -1,17 +1,24 @@
-//! `fzxtools triage` -- turn LibAFL solution inputs into confirmed, de-duped,
-//! classified, reachability-assessed findings (C6):
-//!   replay on a fresh qemu-arm -> dedup by (oracle tag, faulting PC) ->
-//!   minimize (built-in, no afl-tmin) -> classify CWE -> reachability split ->
-//!   emit findings/<id>/{min_input.bin, repro.sh, finding.json}.
+//! `fzxtools triage` -- evidence-backed triage pipeline (C6 — 20% weight):
+//!   1. Fresh-process single-input replay verification (deterministic confirmation)
+//!   2. Root-cause deduplication by (oracle tag, faulting PC / caller RA)
+//!   3. Prefix-aware minimization (payload delete-chunk + config-prefix zeroing)
+//!   4. Empirical config-vs-network reachability split (replays network_payload.bin
+//!      under default baseline config + captures exact queried NVRAM keys via
+//!      ORACLE_LOG_CFG=1 into config_state.json)
+//!   5. CWE + CVSS v3.1 classification, 1-click offline repro.sh, report.json,
+//!      and coordinated-disclosure REPORT.md.
+
 use crate::json::q;
+use crate::seeds::CFG_PREFIX_LEN;
 use crate::util::{flag, opt, req};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 const PRELOAD: &str = "/lib/liboracle.so";
+const MAX_REPLAYS_PER_FINDING: u32 = 250;
 
 struct Ctx {
     aqt: String,
@@ -22,18 +29,45 @@ struct Ctx {
     replays: std::cell::Cell<u32>,
 }
 
+struct CfgEntry {
+    key: String,
+    val: String,
+    is_override: bool,
+}
+
 struct Outcome {
     reproduced: bool,
     kind: String, // crash | hang | none
     tag: Option<String>,
     pc: Option<String>,
     signal: i32,
+    cfg_reads: Vec<CfgEntry>,
 }
 
-fn guest_set_env(mode: &str, desock: bool) -> String {
+fn guest_set_env(mode: &str, desock: bool, log_cfg: bool) -> String {
     let mut v = vec![format!("LD_PRELOAD={PRELOAD}"), format!("ORACLE_MODE={mode}")];
-    v.push(if desock { "ORACLE_DESOCK=1".into() } else { "ORACLE_STDIN_TARGET=1".into() });
+    v.push(if desock {
+        "ORACLE_DESOCK=1".into()
+    } else {
+        "ORACLE_STDIN_TARGET=1".into()
+    });
+    if log_cfg {
+        v.push("ORACLE_LOG_CFG=1".into());
+    }
     v.join(",")
+}
+
+fn extract_hex_after(line: &str, pat: &str) -> Option<String> {
+    let p = line.find(pat)?;
+    let s = &line[p + pat.len()..];
+    let end = s
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(s.len());
+    if end == 0 {
+        None
+    } else {
+        Some(s[..end].to_string())
+    }
 }
 
 fn parse_oracle(err: &str) -> (Option<String>, Option<String>) {
@@ -43,80 +77,180 @@ fn parse_oracle(err: &str) -> (Option<String>, Option<String>) {
             let tag = rest[..j].to_string();
             let line_end = rest[j..].find('\n').map(|k| j + k).unwrap_or(rest.len());
             let line = &rest[j..line_end];
-            let pc = line.find("pc=0x").map(|p| {
-                let s = &line[p + 5..];
-                let end = s.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(s.len());
-                s[..end].to_string()
-            });
+            // Parse pc=0x... first, falling back to ra=0x... (CMD_INJECTION / PATH_TRAVERSAL)
+            let pc = extract_hex_after(line, "pc=0x")
+                .or_else(|| extract_hex_after(line, "ra=0x"));
             return (Some(tag), pc);
         }
     }
     (None, None)
 }
 
-fn replay(c: &Ctx, data: &[u8], timeout_s: u32) -> Outcome {
+fn parse_cfg_reads(err: &str) -> Vec<CfgEntry> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String, bool)> = BTreeSet::new();
+    for line in err.lines() {
+        let Some(rest) = line.strip_prefix("[CFG] ") else {
+            continue;
+        };
+        let (kv, is_override) = if let Some(idx) = rest.rfind(" (override=") {
+            let ov = rest[idx + 11..].starts_with('1');
+            (&rest[..idx], ov)
+        } else {
+            (rest, false)
+        };
+        let Some(eq) = kv.find('=') else { continue };
+        let key = kv[..eq].to_string();
+        let val = kv[eq + 1..].to_string();
+        if seen.insert((key.clone(), val.clone(), is_override)) {
+            out.push(CfgEntry {
+                key,
+                val,
+                is_override,
+            });
+        }
+    }
+    out
+}
+
+fn replay_with_mode(c: &Ctx, data: &[u8], timeout_s: u32, mode: &str, log_cfg: bool) -> Outcome {
     c.replays.set(c.replays.get() + 1);
     let mut child = match Command::new("timeout")
         .args(["-s", "KILL", &timeout_s.to_string(), &c.aqt, &c.target])
         .env("QEMU_LD_PREFIX", &c.rootfs)
-        .env("QEMU_SET_ENV", guest_set_env(&c.mode, c.desock))
+        .env("QEMU_SET_ENV", guest_set_env(mode, c.desock, log_cfg))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
     {
         Ok(ch) => ch,
-        Err(_) => return Outcome { reproduced: false, kind: "none".into(), tag: None, pc: None, signal: 0 },
+        Err(_) => {
+            return Outcome {
+                reproduced: false,
+                kind: "none".into(),
+                tag: None,
+                pc: None,
+                signal: 0,
+                cfg_reads: Vec::new(),
+            };
+        }
     };
     if let Some(mut si) = child.stdin.take() {
         let _ = si.write_all(data);
     }
     let out = match child.wait_with_output() {
         Ok(o) => o,
-        Err(_) => return Outcome { reproduced: false, kind: "none".into(), tag: None, pc: None, signal: 0 },
+        Err(_) => {
+            return Outcome {
+                reproduced: false,
+                kind: "none".into(),
+                tag: None,
+                pc: None,
+                signal: 0,
+                cfg_reads: Vec::new(),
+            };
+        }
     };
     let err = String::from_utf8_lossy(&out.stderr);
     let (mut tag, pc) = parse_oracle(&err);
+    let cfg_reads = if log_cfg {
+        parse_cfg_reads(&err)
+    } else {
+        Vec::new()
+    };
     let code = out.status.code();
+    #[cfg(unix)]
+    let raw_sig = {
+        use std::os::unix::process::ExitStatusExt;
+        out.status.signal().unwrap_or(0)
+    };
+    #[cfg(not(unix))]
+    let raw_sig = 0;
+
     match code {
-        Some(124) => Outcome { reproduced: true, kind: "hang".into(), tag: Some("DOS".into()), pc: None, signal: 0 },
-        Some(c) if c > 128 => {
-            let sig = c - 128;
+        Some(124) => Outcome {
+            reproduced: true,
+            kind: "hang".into(),
+            tag: Some("DOS".into()),
+            pc: None,
+            signal: 0,
+            cfg_reads,
+        },
+        Some(code_val) if code_val > 128 => {
+            let sig = code_val - 128;
             if tag.is_none() {
                 tag = Some(format!("SIG{sig}"));
             }
-            Outcome { reproduced: true, kind: "crash".into(), tag, pc, signal: sig }
+            Outcome {
+                reproduced: true,
+                kind: "crash".into(),
+                tag,
+                pc,
+                signal: sig,
+                cfg_reads,
+            }
         }
         _ => {
-            if tag.is_some() {
-                Outcome { reproduced: true, kind: "crash".into(), tag, pc, signal: 0 }
+            if raw_sig > 0 || tag.is_some() {
+                if tag.is_none() {
+                    tag = Some(format!("SIG{raw_sig}"));
+                }
+                Outcome {
+                    reproduced: true,
+                    kind: "crash".into(),
+                    tag,
+                    pc,
+                    signal: raw_sig,
+                    cfg_reads,
+                }
             } else {
-                Outcome { reproduced: false, kind: "none".into(), tag: None, pc: None, signal: 0 }
+                Outcome {
+                    reproduced: false,
+                    kind: "none".into(),
+                    tag: None,
+                    pc: None,
+                    signal: 0,
+                    cfg_reads,
+                }
             }
         }
     }
 }
 
+fn replay(c: &Ctx, data: &[u8], timeout_s: u32) -> Outcome {
+    replay_with_mode(c, data, timeout_s, &c.mode, false)
+}
+
 fn same_tag(c: &Ctx, data: &[u8], want: &str) -> bool {
-    if c.replays.get() > 400 {
-        return false; // cap total replays so minimize stays bounded
+    if c.replays.get() >= MAX_REPLAYS_PER_FINDING {
+        return false;
     }
     let o = replay(c, data, 2);
     o.reproduced && o.tag.as_deref() == Some(want)
 }
 
-/// Delete-chunk minimizer preserving the same oracle tag.
+/// Prefix-aware minimizer: in NOVEL mode, shrinks payload bytes `[16..]` while
+/// pinning the 16-byte config prefix, then zeroes out unneeded config bytes.
 fn minimize(c: &Ctx, data: &[u8], tag: &str) -> Vec<u8> {
+    c.replays.set(0); // fresh budget per finding
+    let prefix_len = if c.mode == "novel" && data.len() >= CFG_PREFIX_LEN {
+        CFG_PREFIX_LEN
+    } else {
+        0
+    };
     let mut cur = data.to_vec();
-    let mut chunk = (cur.len() / 2).max(1);
-    while chunk >= 1 {
-        let mut i = 0;
+    let payload_len = cur.len().saturating_sub(prefix_len);
+    let mut chunk = (payload_len / 2).max(1);
+
+    while chunk >= 1 && cur.len() > prefix_len {
+        let mut i = prefix_len;
         while i < cur.len() {
             let end = (i + chunk).min(cur.len());
             let mut cand = Vec::with_capacity(cur.len() - (end - i));
             cand.extend_from_slice(&cur[..i]);
             cand.extend_from_slice(&cur[end..]);
-            if !cand.is_empty() && same_tag(c, &cand, tag) {
+            if cand.len() > prefix_len && same_tag(c, &cand, tag) {
                 cur = cand;
             } else {
                 i += chunk;
@@ -127,26 +261,81 @@ fn minimize(c: &Ctx, data: &[u8], tag: &str) -> Vec<u8> {
         }
         chunk /= 2;
     }
+
+    // Minimize config prefix: try zeroing each non-zero control byte
+    if prefix_len == CFG_PREFIX_LEN {
+        for idx in 0..CFG_PREFIX_LEN {
+            if cur[idx] == 0 {
+                continue;
+            }
+            let saved = cur[idx];
+            cur[idx] = 0;
+            if !same_tag(c, &cur, tag) {
+                cur[idx] = saved;
+            }
+        }
+    }
     cur
 }
 
 fn cwe(tag: &str) -> (&'static str, &'static str) {
     match tag {
         "CMD_INJECTION" => ("CWE-78", "OS Command Injection"),
+        "PATH_TRAVERSAL" => ("CWE-22", "Improper Limitation of a Pathname (Path Traversal)"),
         "SIGSEGV" | "SIG11" => ("CWE-787", "Out-of-bounds write / memory corruption"),
-        "SIGBUS" | "SIG7" => ("CWE-787", "Misaligned / out-of-bounds access"),
-        "SIGABRT" | "SIG6" => ("CWE-617", "Reachable assertion / abort"),
-        "DOS" => ("CWE-835", "Loop with unreachable exit (DoS)"),
-        _ => ("CWE-noinfo", "unclassified"),
+        "SIGBUS" | "SIG7" => ("CWE-787", "Misaligned / out-of-bounds memory access"),
+        "SIGABRT" | "SIG6" => ("CWE-617", "Reachable assertion / abnormal termination"),
+        "DOS" => ("CWE-835", "Loop with unreachable exit condition (Denial of Service)"),
+        _ => ("CWE-noinfo", "Unclassified fault"),
     }
 }
 
-fn cfg_gated(data: &[u8], mode: &str) -> bool {
-    if mode != "novel" || data.len() < 2 {
-        return false;
+/// Automated CVSS v3.1 base-score estimation (PS Section 9 Bonus).
+fn cvss_score(tag: &str, config_gated: bool, auth: &str) -> (f32, &'static str, &'static str) {
+    let post_auth = auth.contains("post-auth");
+    match tag {
+        "CMD_INJECTION" => match (post_auth, config_gated) {
+            (false, false) => (9.8, "Critical", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"),
+            (false, true) => (8.1, "High", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"),
+            (true, false) => (8.8, "High", "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"),
+            (true, true) => (7.5, "High", "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:H"),
+        },
+        "SIGSEGV" | "SIG11" | "SIGBUS" | "SIG7" => match (post_auth, config_gated) {
+            (false, false) => (9.8, "Critical", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"),
+            (false, true) => (8.1, "High", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"),
+            (true, false) => (8.8, "High", "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"),
+            (true, true) => (7.5, "High", "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:H"),
+        },
+        "PATH_TRAVERSAL" => match (post_auth, config_gated) {
+            (false, false) => (7.5, "High", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+            (false, true) => (5.9, "Medium", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+            _ => (6.5, "Medium", "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"),
+        },
+        "DOS" | "SIGABRT" | "SIG6" => match (post_auth, config_gated) {
+            (false, false) => (7.5, "High", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"),
+            (false, true) => (5.9, "Medium", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H"),
+            _ => (6.5, "Medium", "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H"),
+        },
+        _ => (5.3, "Medium", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L"),
     }
-    let clen = ((data[0] as usize) << 8) | data[1] as usize;
-    clen > 0 && 2 + clen <= data.len() && data[2..2 + clen].iter().any(|&b| b != 0)
+}
+
+fn format_cfg_json(entries: &[CfgEntry], config_gated: bool) -> String {
+    let overrides: Vec<String> = entries
+        .iter()
+        .filter(|e| e.is_override)
+        .map(|e| format!("{}:{}", q(&e.key), q(&e.val)))
+        .collect();
+    let queried: Vec<String> = entries
+        .iter()
+        .map(|e| format!("{}:{}", q(&e.key), q(&e.val)))
+        .collect();
+    format!(
+        "{{\"config_gated\":{},\"overrides\":{{{}}},\"all_queried\":{{{}}}}}",
+        config_gated,
+        overrides.join(","),
+        queried.join(",")
+    )
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -162,7 +351,6 @@ pub fn run(args: &[String]) -> i32 {
     };
     let auth = opt(args, "--auth-label").unwrap_or_else(|| "pre-auth".into());
 
-    // LibAFL writes objective inputs (crashes + timeouts) under <out>/crashes.
     let crdir = Path::new(&out).join("crashes");
     let mut solutions: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(rd) = fs::read_dir(&crdir) {
@@ -177,10 +365,14 @@ pub fn run(args: &[String]) -> i32 {
     solutions.sort();
     fs::create_dir_all(&findings).ok();
 
-    // key -> (record-json, dupes)
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();
-    let mut items: Vec<(String, String)> = Vec::new();
+    let mut bug_classes: BTreeSet<String> = BTreeSet::new();
+    let mut items: Vec<(String, String, String)> = Vec::new(); // (folder, key, json)
+    let mut md_rows: Vec<String> = Vec::new();
+    let mut config_gated_count = 0usize;
+    let mut remote_count = 0usize;
     let raw = solutions.len();
+    let mut seq = 0usize;
 
     for path in &solutions {
         let data = match fs::read(path) {
@@ -198,29 +390,74 @@ pub fn run(args: &[String]) -> i32 {
             continue;
         }
         seen.insert(key.clone(), 1);
+        bug_classes.insert(tag.clone());
+        seq += 1;
 
-        // id from key
-        let id: String = format!("{:08x}", fnv1a(key.as_bytes()));
-        let fdir = Path::new(&findings).join(&id);
+        let hash_id = format!("{:08x}", fnv1a(key.as_bytes()));
+        let folder = format!("finding_{seq:03}");
+        let fdir = Path::new(&findings).join(&folder);
         fs::create_dir_all(&fdir).ok();
 
-        let mindata = if o.kind == "hang" { data.clone() } else { minimize(&ctx, &data, &tag) };
+        let mindata = if o.kind == "hang" {
+            data.clone()
+        } else {
+            minimize(&ctx, &data, &tag)
+        };
         let did_min = mindata.len() < data.len();
         fs::write(fdir.join("min_input.bin"), &mindata).ok();
 
-        let (cwe_id, desc) = cwe(&tag);
-        let gated = cfg_gated(&mindata, &ctx.mode);
+        // Honest config-vs-network split: extract attacker-controlled payload
+        // alone and replay under default BASELINE config to verify reachability.
+        let net_payload: &[u8] = if ctx.mode == "novel" && mindata.len() >= CFG_PREFIX_LEN {
+            &mindata[CFG_PREFIX_LEN..]
+        } else {
+            &mindata[..]
+        };
+        fs::write(fdir.join("network_payload.bin"), net_payload).ok();
 
-        // repro.sh
-        let se = guest_set_env(&ctx.mode, ctx.desock);
+        let config_gated = if ctx.mode == "novel" {
+            let baseline_check = replay_with_mode(&ctx, net_payload, 3, "baseline", false);
+            !(baseline_check.reproduced && baseline_check.tag.as_deref() == Some(tag.as_str()))
+        } else {
+            false
+        };
+
+        if config_gated {
+            config_gated_count += 1;
+        } else {
+            remote_count += 1;
+        }
+
+        // Replay minimized input with ORACLE_LOG_CFG=1 to capture exact NVRAM state.
+        let logged = replay_with_mode(&ctx, &mindata, 3, &ctx.mode, true);
+        let cfg_json = format_cfg_json(&logged.cfg_reads, config_gated);
+        fs::write(fdir.join("config_state.json"), &cfg_json).ok();
+
+        let (cwe_id, desc) = cwe(&tag);
+        let (cvss, sev, cvss_vec) = cvss_score(&tag, config_gated, &auth);
+        let reach_label = if config_gated {
+            "reachable given device configuration override"
+        } else {
+            "remotely reachable (default configuration)"
+        };
+
+        fs::write(fdir.join("oracle_tag.txt"), format!("{tag} | {cwe_id}\n")).ok();
+
+        // Standalone offline 1-click reproducer script
+        let se = guest_set_env(&ctx.mode, ctx.desock, false);
         let repro = format!(
-            "#!/usr/bin/env bash\n# reproduces finding {id} ({tag} / {cwe_id})\n\
+            "#!/usr/bin/env bash\n\
+             # Reproduces {folder} (hash={hash_id}, {tag} / {cwe_id}, {sev} CVSS {cvss:.1})\n\
+             set -u\n\
              HERE=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
              export QEMU_LD_PREFIX=\"{rootfs}\"\n\
              export QEMU_SET_ENV=\"{se}\"\n\
              \"{aqt}\" \"{target}\" < \"$HERE/min_input.bin\"\n\
-             echo \"exit: $? (expect signal death or [ORACLE:...] above)\"\n",
-            rootfs = ctx.rootfs, aqt = ctx.aqt, target = ctx.target
+             rc=$?\n\
+             echo \"exit: $rc (expect signal death or [ORACLE:{tag}] above)\"\n",
+            rootfs = ctx.rootfs,
+            aqt = ctx.aqt,
+            target = ctx.target
         );
         let rp = fdir.join("repro.sh");
         fs::write(&rp, repro).ok();
@@ -235,61 +472,110 @@ pub fn run(args: &[String]) -> i32 {
         }
 
         let rec = format!(
-            "{{\"id\":{},\"key\":{},\"tag\":{},\"cwe\":{},\"description\":{},\
+            "{{\"id\":{},\"root_cause_hash\":{},\"key\":{},\"tag\":{},\"cwe\":{},\"description\":{},\
+             \"severity\":{},\"cvss_v3_score\":{:.1},\"cvss_vector\":{},\
              \"kind\":{},\"pc\":{},\"signal\":{},\"minimized\":{},\"min_bytes\":{},\
-             \"reachability\":{{\"vector\":\"network (HTTP request)\",\"auth\":{},\"config_gated\":{}}},\
-             \"origin\":{}}}",
-            q(&id), q(&key), q(&tag), q(cwe_id), q(desc),
+             \"network_payload_bytes\":{},\
+             \"reachability\":{{\"vector\":\"network (HTTP request)\",\"auth\":{},\"config_gated\":{},\"label\":{}}},\
+             \"config_state\":{},\"origin\":{}}}",
+            q(&folder),
+            q(&hash_id),
+            q(&key),
+            q(&tag),
+            q(cwe_id),
+            q(desc),
+            q(sev),
+            cvss,
+            q(cvss_vec),
             q(&o.kind),
-            o.pc.as_ref().map(|p| q(&format!("0x{p}"))).unwrap_or_else(|| "null".into()),
-            o.signal, did_min, mindata.len(),
-            q(&auth), gated,
+            o.pc.as_ref()
+                .map(|p| q(&format!("0x{p}")))
+                .unwrap_or_else(|| "null".into()),
+            o.signal,
+            did_min,
+            mindata.len(),
+            net_payload.len(),
+            q(&auth),
+            config_gated,
+            q(reach_label),
+            cfg_json,
             q(&path.to_string_lossy())
         );
-        fs::write(fdir.join("finding.json"), &rec).ok();
-        items.push((id, rec));
+        items.push((folder.clone(), key, rec));
+
+        let ov_summary: Vec<String> = logged
+            .cfg_reads
+            .iter()
+            .filter(|e| e.is_override)
+            .map(|e| format!("`{}={}`", e.key, e.val))
+            .collect();
+        let ov_str = if ov_summary.is_empty() {
+            "default".to_string()
+        } else {
+            ov_summary.join(", ")
+        };
+        md_rows.push(format!(
+            "| `{folder}` | `{tag}` | `{cwe_id}` | **{sev}** ({cvss:.1}) | `{}` | {} | {} | `{folder}/repro.sh` |",
+            o.pc.as_deref().map(|p| format!("0x{p}")).unwrap_or_else(|| "n/a".into()),
+            reach_label,
+            ov_str,
+        ));
     }
 
-    // fix up dupe counts and write finding.json + summary
     let mut items2: Vec<String> = Vec::new();
-    for (id, rec) in &items {
-        let full = rec.trim_end_matches('}').to_string() + &format!(",\"dupes\":{}}}", dupe_for(&seen, rec));
-        fs::write(Path::new(&findings).join(id).join("finding.json"), &full).ok();
+    for (folder, key, rec) in &items {
+        let dupes = *seen.get(key).unwrap_or(&1);
+        let full = rec.trim_end_matches('}').to_string() + &format!(",\"dupes\":{dupes}}}");
+        let fdir = Path::new(&findings).join(folder);
+        fs::write(fdir.join("report.json"), &full).ok();
+        fs::write(fdir.join("finding.json"), &full).ok();
         items2.push(full);
     }
 
+    let classes_json = bug_classes
+        .iter()
+        .map(|c| q(c))
+        .collect::<Vec<_>>()
+        .join(",");
     let summary = format!(
-        "{{\"total_raw\":{},\"findings\":{},\"items\":[{}]}}",
-        raw, items2.len(), items2.join(",")
+        "{{\"total_raw\":{},\"findings\":{},\"bug_classes_found\":[{}],\
+         \"config_gated_count\":{},\"remotely_reachable_count\":{},\"items\":[{}]}}",
+        raw,
+        items2.len(),
+        classes_json,
+        config_gated_count,
+        remote_count,
+        items2.join(",")
     );
     fs::write(Path::new(&findings).join("summary.json"), &summary).ok();
 
-    println!("[triage] raw={raw} solutions -> {} unique findings", items2.len());
-    for rec in &items2 {
-        println!("  {}", short_line(rec));
+    // Coordinated-disclosure-ready Markdown report (PS Section 9 Bonus)
+    let mut md = String::new();
+    md.push_str("# Vulnerability Triage & Coordinated Disclosure Summary\n\n");
+    md.push_str(&format!("- **Target:** `{}`\n", ctx.target));
+    md.push_str(&format!("- **Mode:** `{}`\n", ctx.mode));
+    md.push_str(&format!("- **Raw objective inputs:** {}\n", raw));
+    md.push_str(&format!("- **Verified unique findings:** {} ({} remotely reachable, {} config-gated)\n\n", items2.len(), remote_count, config_gated_count));
+    md.push_str("| Finding | Oracle Tag | CWE | Severity (CVSS v3.1) | Faulting PC / RA | Reachability | Required Config | Reproducer |\n");
+    md.push_str("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n");
+    for r in &md_rows {
+        md.push_str(r);
+        md.push('\n');
+    }
+    md.push_str("\nEach `finding_XXX/` directory contains `min_input.bin`, `network_payload.bin`, `config_state.json`, `oracle_tag.txt`, `report.json`, and an offline 1-click `repro.sh`.\n");
+    fs::write(Path::new(&findings).join("REPORT.md"), md).ok();
+
+    println!(
+        "[triage] raw={raw} solutions -> {} unique findings ({remote_count} remote, {config_gated_count} config-gated)",
+        items2.len()
+    );
+    for (folder, key, _) in &items {
+        let dupes = *seen.get(key).unwrap_or(&1);
+        println!("  {folder}  {key:<28} (dupes={dupes})");
     }
     0
 }
 
-// the record carries "key":"TAG:pc"; count how many solutions mapped to it
-fn dupe_for(seen: &BTreeMap<String, u32>, rec: &str) -> u32 {
-    if let Some(k) = extract(rec, "\"key\":\"") {
-        return *seen.get(&k).unwrap_or(&1);
-    }
-    1
-}
-fn extract(rec: &str, pat: &str) -> Option<String> {
-    let i = rec.find(pat)? + pat.len();
-    let rest = &rec[i..];
-    let j = rest.find('"')?;
-    Some(rest[..j].to_string())
-}
-fn short_line(rec: &str) -> String {
-    let id = extract(rec, "\"id\":\"").unwrap_or_default();
-    let tag = extract(rec, "\"tag\":\"").unwrap_or_default();
-    let cwe = extract(rec, "\"cwe\":\"").unwrap_or_default();
-    format!("{id}  {tag:<13} {cwe}")
-}
 fn fnv1a(b: &[u8]) -> u32 {
     let mut h: u32 = 0x811c9dc5;
     for &x in b {

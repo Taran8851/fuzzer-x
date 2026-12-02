@@ -14,10 +14,12 @@
  *   3. CMD_INJECTION  -- system() built from the "host" value (reaches the
  *                        liboracle system() oracle; shell metachars flagged).
  *   4. DOS / hang     -- while(1) spin when the first byte of "mode" is 'Z'.
+ *   5. CONFIG-GATED   -- diagnostic command sink reachable ONLY when device
+ *                        config nvram_get("telnet.enable") == "1" (proves
+ *                        C1 config co-fuzzing reaches paths baseline misses).
  *
  * Build (ARMv7 uClibc, dynamically linked against the rootfs loader):
- *   arm-linux-gnueabi-gcc -marm -march=armv7-a -o dummy_parser dummy_parser.c
- * (run under qemu-arm -L $ROOTFS; see run_fuzzer.sh)
+ *   arm-linux-gcc -march=armv7-a -O2 -o dummy_parser dummy_parser.c
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,18 +28,25 @@
 
 #define MAXREQ 4096
 
-/* Return a pointer to the value of `key` in the parsed request, or NULL. */
-static char *get_field(char *req, const char *key) {
+/* Weak reference resolved by LD_PRELOAD=liboracle.so at runtime. */
+extern char *nvram_get(const char *name) __attribute__((weak));
+
+/* Return a pointer to the value of `key` in the parsed request, or NULL.
+ * Copies into a scratch buffer so earlier lookups do not truncate `req`. */
+static char *get_field(const char *req, const char *key) {
+    static char val[MAXREQ + 1];
     char needle[64];
     int n = snprintf(needle, sizeof(needle), "%s=", key);
     if (n < 0 || n >= (int)sizeof(needle)) return NULL;
-    char *p = strstr(req, needle);
+    const char *p = strstr(req, needle);
     if (!p) return NULL;
     p += strlen(needle);
-    /* value runs to the next '&' or end */
-    char *end = strpbrk(p, "&\r\n");
-    if (end) *end = '\0';
-    return p;
+    const char *end = strpbrk(p, "& \r\n");
+    size_t len = end ? (size_t)(end - p) : strlen(p);
+    if (len > MAXREQ) len = MAXREQ;
+    memcpy(val, p, len);
+    val[len] = '\0';
+    return val;
 }
 
 int main(void) {
@@ -82,6 +91,18 @@ int main(void) {
         char cmd[256];
         snprintf(cmd, sizeof(cmd), "ping -c 1 %s", host);
         system(cmd);         /* host="x; reboot" etc -> CMD_INJECTION oracle */
+    }
+
+    /* --- Bug 5: config-gated branch (unreachable under default config) -- */
+    if (nvram_get) {
+        const char *en = nvram_get("telnet.enable");
+        if (en && strcmp(en, "1") == 0) {
+            char *diag = get_field(req, "diag");
+            if (diag && diag[0] == 'X') {
+                volatile char *bad = NULL;
+                *bad = '!';  /* config-gated SIGSEGV at distinct PC */
+            }
+        }
     }
 
     write(1, "OK\n", 3);
