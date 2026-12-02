@@ -41,9 +41,18 @@ Result: httpd initializes fully and begins selecting on its listen socket.
 
 The AFL/LibAFL forkserver snapshots at the ELF entry, so httpd re-runs its
 entire init (nvram, ifaddr, cfm connect, listen) on every exec → ~1 exec/s.
-Set `AFL_ENTRYPOINT=<addr of the accept loop>` for a deferred forkserver that
-snapshots after init, so each exec only runs request handling. This is the next
-step for a fast httpd campaign; the pipeline is already correct without it.
+A deferred forkserver that snapshots after init (at the top of the serve loop)
+makes each exec run only request handling.
+
+This is wired: `fzxfuzz --entrypoint <hex>` sets `AFL_ENTRYPOINT`, and liboracle
+logs the exact address under `ORACLE_DEBUG` (the PC after `listen()` returns,
+e.g. `0x1bb78` on this image). The shim is already deferred-forkserver safe:
+`slurp` happens in `accept()` (post-snapshot, per child), the listen trigger is
+never drained (stays readable across forks), and later `accept`s return
+`EAGAIN`. Remaining: the exact `AFL_ENTRYPOINT` address/semantics still need
+tuning (the forkserver handshake didn't complete at the first candidate
+address), so httpd campaigns currently run on the correct-but-slow default
+forkserver. Correctness does not depend on it.
 
 ## Reproduce the current state
 

@@ -43,13 +43,22 @@ else   # dummy_parser: plain HTTP-ish seeds, both modes identical (no config dep
   cp seeds_baseline/s2 seeds_novel/s2
 fi
 
+# Static recon (scout) + structure-aware token dictionary from the firmware.
+"$FT" scout --target "$ROOTFS/bin/httpd" --o scout.json >/dev/null 2>&1 || true
+{ strings -n 5 "$ROOTFS/bin/httpd" | grep -oE '/goform/[A-Za-z0-9_]+' | sort -u
+  printf 'GET\nPOST\nHost:\nContent-Length:\nHTTP/1.1\n&\n=\n'
+  grep -rhoE 'name="[A-Za-z0-9_]{2,20}"' "$ROOTFS"/webroot_ro 2>/dev/null \
+    | sed 's/name="//;s/"//' | sort -u | head -40
+} > tokens.txt 2>/dev/null || true
+TOK=""; [ -s tokens.txt ] && TOK="--tokens tokens.txt"
+
 echo "=== [3/5] BASELINE campaign (${TIME}s) ==="
 "$FZX" --mode baseline --target "$TARGET" --rootfs "$ROOTFS" \
-    --seeds seeds_baseline --out out_baseline --time "$TIME" $DF || true
+    --seeds seeds_baseline --out out_baseline --time "$TIME" $DF $TOK || true
 
 echo "=== [4/5] NOVEL campaign (${TIME}s) ==="
 "$FZX" --mode novel --target "$TARGET" --rootfs "$ROOTFS" \
-    --seeds seeds_novel --out out_novel --time "$TIME" $DF || true
+    --seeds seeds_novel --out out_novel --time "$TIME" $DF $TOK || true
 
 echo "=== [5/5] triage + metrics ==="
 rm -rf findings

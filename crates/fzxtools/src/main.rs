@@ -8,6 +8,7 @@ mod json;
 mod seeds;
 mod triage;
 mod metrics;
+mod scout;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -17,8 +18,9 @@ fn main() {
         "seeds" => seeds::run(&rest),
         "triage" => triage::run(&rest),
         "metrics" => metrics::run(&rest),
+        "scout" => scout::run(&rest),
         _ => {
-            eprintln!("usage: fzxtools <seeds|triage|metrics> [options]");
+            eprintln!("usage: fzxtools <seeds|triage|metrics|scout> [options]");
             2
         }
     };

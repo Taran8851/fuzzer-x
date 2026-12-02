@@ -142,7 +142,10 @@ static size_t        g_key_seen   = 0;  /* i-th distinct getter call */
 static void slurp_input(void);   /* fwd decl: lazy per-exec input read */
 
 static const char *lookup_cfg(const char *name) {
-    slurp_input();   /* ensure the NOVEL config prefix is peeled first */
+    /* No slurp here: config getters called during init (pre-accept) run before
+     * the deferred-forkserver snapshot and must use defaults. The per-exec
+     * input (and NOVEL prefix) is read in accept(); request-time getters then
+     * see the steered values. */
     if (!name) return NULL;
     for (int i = 0; i < g_cfg_n; i++) {
         if (strcmp(name, g_cfg[i].key) == 0) {
@@ -394,17 +397,22 @@ int socket(int dom, int type, int proto) {
     return -1;
 }
 int bind(int s, const struct sockaddr *a, socklen_t l) { (void)s;(void)a;(void)l; return 0; }
-/* The listening socket: make it readable EXACTLY ONCE (one trigger byte into
- * its peer) so httpd's select fires a single accept, but the listen fd carries
- * no payload -- the payload rides the connection socket accept() hands back. */
+/* The listening socket: leave a trigger byte in its peer so the listen fd is
+ * readable (httpd's select fires accept). We do NOT drain it, so it stays
+ * readable across every forkserver child; accept() returns EAGAIN after the
+ * first call, which makes httpd service the connection instead of re-accepting.
+ * The payload rides the connection socket accept() hands back, never here.
+ * NB: no slurp here -- the deferred-forkserver snapshot is taken right after
+ * listen (AFL_ENTRYPOINT = this function's return address, logged below), so
+ * the per-exec input must be read later, in accept(). */
 int listen(int s, int b) {
     (void)b;
-    slurp_input();
     if (s >= 0 && s < 1024 && g_peer[s] >= 0) {
         char t = '!';
         ssize_t w = write(g_peer[s], &t, 1);
         (void)w;
-        DBG("[oracle] listen(%d): armed one accept\n", s);
+        DBG("[oracle] listen(%d) ret=%p (use as AFL_ENTRYPOINT)\n",
+            s, __builtin_return_address(0));
     }
     return 0;
 }
@@ -417,16 +425,14 @@ int connect(int s, const struct sockaddr *a, socklen_t l) {
     DBG("[oracle] connect(%d) -> faked ok (client)\n", s);
     return 0;
 }
-/* First accept: drain the listen trigger (so it stops being "readable" and
- * httpd stops re-accepting), then return a FRESH socketpair carrying the fuzz
- * payload + EOF. Later accepts report "no pending connection". */
+/* First accept: read THIS exec's input (post-snapshot), then return a FRESH
+ * socketpair carrying the fuzz payload + EOF. Later accepts report "no pending
+ * connection" so httpd services the connection we just handed back. */
 int accept(int s, struct sockaddr *a, socklen_t *l) {
-    (void)a; (void)l;
+    (void)s; (void)a; (void)l;
     if (g_accepted) { errno = EAGAIN; return -1; }
     slurp_input();
     g_accepted = 1;
-    char drain[8];
-    (void)sys_read(s, drain, sizeof drain);   /* consume the trigger byte */
     int cp[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, cp) != 0) { errno = EAGAIN; return -1; }
     size_t off = 0;

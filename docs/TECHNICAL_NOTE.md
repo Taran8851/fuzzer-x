@@ -59,6 +59,16 @@ run.sh ──► fzxtools seeds ──► seeds┤
                                                       + fzxtools metrics ─► metrics.json
 ```
 
+Supporting tools: **`fzxtools scout`** statically parses the stripped ELF
+(std-only, no deps) to confirm arch/interp/`DT_NEEDED`, auto-discover the config
+channel (29 flagged nvram/Cfm/exec symbols), and cluster `.rodata` into nvram
+key families — grounding the shim's config table and the seed/token corpus.
+**Structure-aware mutation** uses an AFL-style token dictionary of real endpoint
+paths and field names mined from the firmware, merged into havoc so inputs reach
+`/goform` handlers faster. **`baseline_afl.sh`** reproduces the mandated stock
+AFL++/qemuafl baseline on the same target/shim/seeds for the C2 comparison
+(`docs/BASELINE.md`).
+
 `liboracle.so` (single preloaded shim, no `dlsym`, needs only `libc.so.0`) does
 four jobs: **(a)** bring-up shims (nvram/Cfm config, `ioctl`/interface answers,
 `fork`/`daemon` neutralisation, minimal self-desock); **(b)** the config
