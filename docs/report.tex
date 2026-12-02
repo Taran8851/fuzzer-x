@@ -1,0 +1,262 @@
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=0.9in]{geometry}
+\usepackage{booktabs}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{parskip}
+
+\definecolor{codebg}{gray}{0.96}
+\lstset{basicstyle=\ttfamily\footnotesize,backgroundcolor=\color{codebg},
+  breaklines=true,frame=none,columns=fullflexible,xleftmargin=6pt}
+
+\title{\vspace{-2.0em}\textbf{Sovereign Vulnerability Discovery in Closed-Source\\
+Telecom Firmware --- Approach \& System Report}}
+\author{Inter IIT Tech Meet 15.0 --- \texttt{fuzzer-x} prototype}
+\date{\today}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\begin{abstract}
+\noindent We present \texttt{fuzzer-x}, an offline pipeline that takes a
+stripped ARM firmware binary through the full discovery chain: unpack, stand up
+a network-facing service under user-mode emulation \emph{without source,
+symbols, or the physical device}, drive it with coverage-guided inputs that
+reach real handler logic, observe defects with oracles stronger than a bare
+crash, and triage raw signals into reproducible, de-duplicated, classified,
+reachability-assessed findings. The target is the Tenda AC15 \texttt{httpd}
+(ARMv7-A Thumb-2, uClibc, dynamically linked, stripped). The \textbf{novel core}
+is \emph{recording-free, coverage-guided co-fuzzing of the device configuration
+channel jointly with the network request}. The engine is LibAFL driving
+\texttt{afl-qemu-trace}; the whole loop runs on one workstation with no GPU.
+\end{abstract}
+
+\section{Problem and constraints}
+Telecom edge firmware is closed-source, rarely updated, internet-facing, and
+built for uncommon ABIs against a bespoke libc. A single pre-auth flaw scales to
+millions of units. The task: autonomously carry one firmware image through
+\emph{unpack $\to$ harness $\to$ reach depth $\to$ observe $\to$ triage $\to$
+report}, on a modest footprint, with a \emph{materially new} core technique.
+Hard constraints (C1--C7): genuine novelty; a quantified win over a reproduced
+AFL++/qemuafl baseline; a commodity single-workstation footprint with no GPU;
+fully offline/sovereign; no source/symbols/silicon; evidence over crashes
+(reproducible, de-duplicated, classified, reachability-assessed); authorized and
+defensive only.
+
+\section{Target characterization}
+Confirmed statically from the image (our \texttt{scout} tool, \S\ref{sec:scout}):
+\begin{itemize}[nosep]
+  \item \texttt{bin/httpd}: ELF32 ARM, EABI5, \textbf{ARMv7-A Thumb-2},
+        interpreter \texttt{/lib/ld-uClibc.so.0}, dynamically linked,
+        \textbf{stripped}.
+  \item 13 \texttt{DT\_NEEDED} libraries present in the rootfs (\texttt{libnvram.so},
+        \texttt{libCfm.so}, \texttt{libChipApi.so}, \texttt{libtpi.so},
+        \texttt{libc.so.0}, \dots).
+  \item 29 config/attack-surface imports: \texttt{bcm\_nvram\_get},
+        \texttt{GetValue}, \texttt{envram\_get\_value}, \texttt{nvram\_commit},
+        \texttt{system}, \texttt{popen}, \texttt{execve}, \texttt{doSystemCmd},
+        \texttt{loginUserInfo}, \dots
+  \item Real endpoints baked in: \texttt{/goform/GetRouterStatus},
+        \texttt{/goform/getProduct}, \texttt{/goform/WifiApScan}, \texttt{/goform/telnet}, \dots
+\end{itemize}
+
+\section{Novel approach: config-channel co-fuzzing (C1)}
+A firmware daemon does not read its input from the network alone. On every
+request, Tenda \texttt{httpd} also reads a \emph{second input channel --- the
+device configuration} --- via \texttt{bcm\_nvram\_get}/\texttt{GetValue}/
+\texttt{envram\_*}. That channel decides which parsers and handlers are even
+reachable (e.g.\ a handler guarded by
+\texttt{if(nvram("telnet.enable"))}). Existing rehosting fuzzers treat
+configuration as a \emph{fixed backdrop}: they hard-code or record it so the
+daemon merely boots, then fuzz the packet against that one frozen state.
+
+\textbf{Our idea:} make the configuration channel part of the fuzzed input and
+drive it with the same coverage feedback as the packet. Each test case is
+\begin{center}
+\texttt{[ cfg\_len : 2B BE ][ cfg-control bytes ][ HTTP payload ]}
+\end{center}
+The preloaded shim intercepts every config getter; in \textsc{novel} mode the
+$i$-th distinct key lookup is answered from a small candidate table indexed by a
+byte of the cfg-control prefix, in \textsc{baseline} mode the prefix is ignored
+and getters return fixed defaults. Because the shim's branch on the returned
+value executes inside instrumented QEMU, the scheduler sees config-dependent
+coverage and \emph{mutates the config bytes and the packet jointly}. No
+recording, no symbols, no second process.
+
+\textbf{Why prior art does not cover this.}
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Prior work & Configuration treatment & Gap we close \\
+\midrule
+nvram-faker, Firmadyne \texttt{libnvram} & fixed values so the daemon boots & config never varies \\
+Greenhouse (rehosting) & auto-rehosts to \emph{run} & does not fuzz the config channel \\
+EnvFuzz & record-and-replay the environment & needs a recording; x86-only (E9Patch) \\
+\bottomrule
+\end{tabular}
+\end{center}
+The contribution is a recording-free, coverage-guided co-fuzzing \emph{seam} on
+the config channel, realised as an \texttt{LD\_PRELOAD} interposer that also
+serves as the desock layer and the oracle host.
+
+\section{System architecture}
+\begin{lstlisting}
+firmware image --> build.sh --> liboracle.so (ARM uClibc) + dummy_parser
+                                  |
+run.sh --> fzxtools scout -------> scout.json   (arch, DT_NEEDED, config symbols)
+        --> fzxtools seeds ------> seeds + token dictionary (real endpoints)
+                                  v
+   fzxfuzz (LibAFL ForkserverExecutor) --> afl-qemu-trace (ARM)  <-- LD_PRELOAD=liboracle.so
+                                  |   edge coverage over { config branch, packet }
+                                  v
+       crashes / hangs --> fzxtools triage --> findings/<id>/{min_input.bin,repro.sh,finding.json}
+                                           --> fzxtools metrics --> metrics.json
+\end{lstlisting}
+\texttt{liboracle.so} is a single preloaded shim (no \texttt{dlsym}; needs only
+\texttt{libc.so.0}) doing four jobs: bring-up shims, the config co-fuzzing seam,
+the oracles, and a self-contained desock. The engine is stock LibAFL; the host
+tools (\texttt{fzxtools}: seeds/triage/metrics/scout) are std-only Rust so they
+build offline with no vendored crates.
+
+\section{Standing up httpd under emulation (bring-up before downstream)}
+The hardest part is making a stripped network daemon run at all under
+\texttt{qemu-arm} with no NIC, no config store, and no peer daemons. Each
+landmine below stalled \texttt{httpd} until shimmed; all are in
+\texttt{liboracle.c} and were diagnosed with \texttt{QEMU\_STRACE}.
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Landmine & Symptom & Shim \\
+\midrule
+NVRAM/Cfm config & aborts on NULL config value & defaults table (never NULL) \\
+Interface wait & spins on \texttt{ioctl(SIOCGIFADDR,"br0")} & canned 192.168.0.1 / UP flags \\
+Daemonisation & double-fork detaches, escapes timeout & \texttt{fork()}$\to$0, \texttt{daemon()} no-op \\
+cfm IPC & \texttt{connect()} fails $\to$ \texttt{exit} & \texttt{connect} faked OK, IPC reads EOF \\
+Socket I/O & no real client connects & self-desock (below) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Self-desock.} \texttt{socket()} returns a real \texttt{socketpair};
+\texttt{listen()} leaves one trigger byte in the peer so the listen fd is
+readable exactly once; the first \texttt{accept()} reads \emph{this exec's}
+input (peeling the cfg prefix), then returns a fresh socketpair whose peer is
+filled with the request bytes followed by EOF; later \texttt{accept}s return
+\texttt{EAGAIN} so \texttt{httpd} services the connection rather than
+re-accepting; \texttt{close()} of the connection ends the exec (one request per
+input). \textbf{Result (verified):} \texttt{httpd} clears all init, accepts a
+desocketed connection, reads the full request, and \emph{runs the handler} ---
+for \texttt{/goform/GetRouterStatus} it opens \texttt{/proc/uptime} and builds a
+response --- then exits cleanly.
+
+\section{Oracles (beyond a bare crash)}
+\begin{itemize}[nosep]
+  \item \textbf{Command injection (CWE-78):} hooks \texttt{system}/\texttt{popen}/
+        \texttt{execve}/\texttt{doSystemCmd} and fires only when a shell
+        metacharacter run \emph{also appears verbatim in the current fuzz input}
+        (ties the sink to attacker-controlled bytes $\Rightarrow$ low false
+        positives). The sink is swallowed, never executed (C7).
+  \item \textbf{Memory/DoS:} \texttt{SIGSEGV}/\texttt{SIGABRT}/\texttt{SIGBUS}
+        handler (\texttt{SA\_SIGINFO}) records the faulting PC and fault address,
+        then re-raises with the default disposition so the fuzzer sees a real
+        signal death (AFL/LibAFL detect crashes via \texttt{WIFSIGNALED}, not
+        exit code). Infinite loops are caught by the per-exec timeout.
+\end{itemize}
+
+\section{Triage: evidence over crashes (C6)}
+\texttt{fzxtools triage} turns raw solutions into findings: (1) \emph{replay} on
+a fresh \texttt{qemu-arm} process to confirm reproduction; (2) \emph{root-cause
+de-dup} by (oracle tag, faulting PC); (3) \emph{minimize} with a built-in
+delete-chunk minimizer; (4) \emph{classify} to a CWE; (5) \emph{reachability
+split} (network vector, config-gated?, pre/post-auth); (6) emit
+\texttt{findings/<id>/\{min\_input.bin, repro.sh, finding.json\}}. Each
+\texttt{repro.sh} re-runs the finding standalone under \texttt{afl-qemu-trace}.
+
+\section{Engine, structure-aware mutation, and scout}\label{sec:scout}
+\textbf{Engine.} LibAFL \texttt{ForkserverExecutor} drives \texttt{afl-qemu-trace}
+(ARM user-mode) with a \texttt{HitcountsMapObserver} over the shared coverage
+map, \texttt{MaxMapFeedback} for corpus, and crash/timeout objectives.
+\textsc{baseline} vs \textsc{novel} differ by one environment variable, so the
+measured contribution of the config seam is fair by construction.
+
+\textbf{Toolchain pin (an interesting bug).} LibAFL 0.13.2's observer lookup
+relies on a stable-specialization trick in \texttt{libafl\_bolts::type\_eq}
+(\texttt{[W;1].clone()}) that rustc $\gtrsim$1.9x no longer honors --- making
+\emph{every} \texttt{ObserversTuple::get} silently return \texttt{None} and the
+fuzzer panic. We bisected it (works on 1.81--1.89, broken on 1.97+) and pinned
+rustc \textbf{1.89.0} via \texttt{rust-toolchain.toml} (also supports the
+edition-2024 dependencies).
+
+\textbf{Structure-aware mutation.} An AFL-style token dictionary of real endpoint
+paths and field names mined from the firmware is merged into havoc, so inputs
+splice in meaningful tokens and reach \texttt{/goform} handlers quickly.
+
+\textbf{scout.} A std-only ELF parser confirms arch/interp/\texttt{DT\_NEEDED},
+auto-discovers the config channel (29 flagged symbols), and clusters
+\texttt{.rodata} into nvram key families (e.g.\ \texttt{sys.*}, \texttt{wan\%d.*},
+\texttt{wl2g.*}), grounding both the shim's config table and the seed/token
+corpus.
+
+\section{Baseline comparison (C2) and results}
+Host (declared for throughput normalisation): Intel i7-13650HX, 20 cores,
+15\,GB RAM, \textbf{GPU~=~0}; single-process user-mode QEMU.
+
+On the \texttt{dummy\_parser} safety-net target (four seeded defect classes),
+30\,s/campaign, same shim, seeds and hardware:
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Axis & AFL++/qemuafl (SOTA) & LibAFL (ours) & Notes \\
+\midrule
+exec/s & 1643 & $\sim$1016 & engines count differently \\
+edges / corpus & 64 & 46--53 & map edges vs.\ corpus entries \\
+time-to-first-finding & 2\,s & 3\,s & both fast \\
+peak RAM & \multicolumn{2}{c}{$\le$7\,MB} & commodity (C3) \\
+triage findings & raw crashes & \textbf{1 unique} & 109 raw $\to$ 1 (CWE-78, 18\,B) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Triage collapses $\sim$100 raw solutions into a single de-duplicated,
+classified, minimized, reproducible finding --- the triage gap is exactly where
+noisy crash-spam tools stop. On the real \texttt{httpd} the same loop reaches
+\texttt{/goform} handlers and produces solutions; a \emph{quantified} httpd
+head-to-head awaits the deferred-forkserver throughput work below.
+
+\section{Constraints compliance (C1--C7)}
+\begin{center}
+\begin{tabular}{@{}cl@{}}
+\toprule
+ID & Status \\
+\midrule
+C1 Novelty & Recording-free coverage-guided config-channel co-fuzzing seam (\S3) \\
+C2 vs SOTA & Reproduced AFL++/qemuafl baseline, same target/shim/seeds (\texttt{baseline\_afl.sh}) \\
+C3 Footprint & One workstation, GPU~=~0, $\le$7\,MB, metrics.json reports exec/s and RAM \\
+C4 Offline & Toolchain + engine vendored; std-only host tools; no cloud/LLM \\
+C5 No src/silicon & Stripped ARMv7 uClibc ELF under \texttt{qemu-arm}; no symbols/device \\
+C6 Evidence & Replay, PC/tag dedup, minimize, CWE, reachability, \texttt{repro.sh} \\
+C7 Authorized & Provided image only; injection sink swallowed, never executed \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Current status, limitations, next steps}
+\textbf{Working \& verified:} full pipeline build$\to$seeds$\to$fuzz$\to$triage$\to$
+metrics on the safety-net target with real findings; the novel seam, oracles,
+triage, structure-aware mutator, scout, and the AFL++ baseline; \texttt{httpd}
+brought up to \emph{reach and return from its request handler}.
+
+\textbf{Limitations / next:} (1) \emph{httpd throughput} --- the forkserver
+snapshots at the ELF entry, so \texttt{httpd} re-runs full init per exec
+($\sim$1 exec/s). A deferred forkserver (\texttt{fzxfuzz --entrypoint}, setting
+\texttt{AFL\_ENTRYPOINT} at the post-\texttt{listen} PC) is wired and the shim is
+made deferred-safe; the exact entrypoint address still needs tuning. This is the
+single highest-leverage remaining item and gates a quantified httpd finding.
+(2) Feed scout's discovered nvram keys directly into the shim's steering table.
+(3) \texttt{cargo vendor} for a fully air-gapped build. Bonus: CVSS scoring,
+cross-version patch-diff, inter-binary call-graph reachability.
+
+\end{document}

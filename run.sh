@@ -91,9 +91,9 @@ fi
 }
 
 case "$TARGET_SEL" in
-  dummy) TARGET="$HERE/test_target/dummy_parser"; DF="";         HANG_FLAG="--hang 250";  AUTH="pre-auth";;
-  httpd) TARGET="$ROOTFS/bin/httpd";              DF="--desock"; HANG_FLAG="--hang 2000"; AUTH="pre-auth-if-session";;
-  *)     TARGET="$TARGET_SEL";                    DF="";         HANG_FLAG="--hang 2000"; AUTH="pre-auth";;
+  dummy) TARGET="$HERE/test_target/dummy_parser"; DF="";         HANG_FLAG="--hang 250";  AUTH="pre-auth";         PERSIST="";;
+  httpd) TARGET="$ROOTFS/bin/httpd";              DF="--desock"; HANG_FLAG="--hang 2000"; AUTH="pre-auth-if-session"; PERSIST="${PERSIST_ADDR:-0x1bc70}";;
+  *)     TARGET="$TARGET_SEL";                    DF="";         HANG_FLAG="--hang 2000"; AUTH="pre-auth";         PERSIST="${PERSIST_ADDR:-}";;
 esac
 
 # Create a unique per-run output directory accumulating every artifact together
@@ -110,6 +110,9 @@ FZX="$HERE/target/release/fzxfuzz"
 FT="$HERE/target/release/fzxtools"
 AQT="$HERE/third_party/AFLplusplus/afl-qemu-trace"
 EP_FLAG=""; [ -n "$ENTRYPOINT" ] && EP_FLAG="--entrypoint $ENTRYPOINT"
+# QEMU persistent loop (HSPFuzzer-style connection reuse): ~1500x httpd speedup.
+# Mutually exclusive with --entrypoint; set PERSIST_ADDR= to disable.
+PE_FLAG=""; [ -n "$PERSIST" ] && [ -z "$ENTRYPOINT" ] && PE_FLAG="--persistent-addr $PERSIST"
 
 echo "=== [1/6] build (offline) ==="
 ROOTFS="$ROOTFS" ./build.sh
@@ -133,7 +136,7 @@ echo "=== [4/6] BASELINE campaign (${TIME}s, config seam OFF) ==="
 # shellcheck disable=SC2086
 "$FZX" --mode baseline --target "$TARGET" --rootfs "$ROOTFS" \
     --seeds "$RUN_DIR/seeds_baseline" --out "$RUN_DIR/out_baseline" --time "$TIME" \
-    --aqt "$AQT" $DF $HANG_FLAG $TOK $EP_FLAG || true
+    --aqt "$AQT" $DF $HANG_FLAG $TOK $EP_FLAG $PE_FLAG || true
 
 AFL_FLAG=""
 if [ "$WITH_AFL" -eq 1 ] && [ -x "$HERE/third_party/AFLplusplus/afl-fuzz" ]; then
@@ -148,16 +151,18 @@ echo "=== [5/6] NOVEL campaign (${TIME}s, config co-fuzzing seam ON) ==="
 # shellcheck disable=SC2086
 "$FZX" --mode novel --target "$TARGET" --rootfs "$ROOTFS" \
     --seeds "$RUN_DIR/seeds_novel" --out "$RUN_DIR/out_novel" --time "$TIME" \
-    --aqt "$AQT" $DF $HANG_FLAG $TOK $EP_FLAG || true
+    --aqt "$AQT" $DF $HANG_FLAG $TOK $EP_FLAG $PE_FLAG || true
 
 echo "=== [6/6] triage + evidence + metrics ==="
 # shellcheck disable=SC2086
 "$FT" triage --out "$RUN_DIR/out_novel" --target "$TARGET" --rootfs "$ROOTFS" \
-    --mode novel --aqt "$AQT" $DF --findings "$RUN_DIR/findings" --auth-label "$AUTH"
+    --mode novel --aqt "$AQT" $DF --scout "$RUN_DIR/scout_profile.json" \
+    --findings "$RUN_DIR/findings" --auth-label "$AUTH"
 # Also triage baseline for fair finding-depth comparison
 # shellcheck disable=SC2086
 "$FT" triage --out "$RUN_DIR/out_baseline" --target "$TARGET" --rootfs "$ROOTFS" \
-    --mode baseline --aqt "$AQT" $DF --findings "$RUN_DIR/findings_baseline" --auth-label "$AUTH" || true
+    --mode baseline --aqt "$AQT" $DF --scout "$RUN_DIR/scout_profile.json" \
+    --findings "$RUN_DIR/findings_baseline" --auth-label "$AUTH" || true
 
 # shellcheck disable=SC2086
 "$FT" metrics --mode novel --baseline "$RUN_DIR/out_baseline" --novel "$RUN_DIR/out_novel" $AFL_FLAG \

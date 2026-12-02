@@ -269,6 +269,12 @@ pub fn run(args: &[String]) -> i32 {
     let mut rodata_off = 0usize;
     let mut rodata_size = 0usize;
     let mut float_abi = "n/a";
+    // httpd's own executable .text virtual-address range (from the exec PT_LOAD
+    // segment). Valid as-is for ET_EXEC (runtime vaddr == static vaddr); for
+    // ET_DYN/PIE a load bias would apply at runtime, so we emit "pie":true and
+    // triage skips the in-text check. Tenda httpd is typically ET_EXEC.
+    let mut text_lo: u32 = 0;
+    let mut text_hi: u32 = 0;
 
     if ei_class == 1 {
         let e_phoff = u32e(&b, 28, le) as usize;
@@ -292,6 +298,15 @@ pub fn run(args: &[String]) -> i32 {
             } else if p_type == PT_DYNAMIC {
                 dyn_off = p_offset;
                 dyn_size = p_filesz;
+            } else if p_type == PT_LOAD && text_hi == 0 {
+                // PF_X = 0x1: first loadable executable segment = httpd's own code.
+                let p_flags = u32e(&b, p + 24, le);
+                if p_flags & 0x1 != 0 {
+                    let p_vaddr = u32e(&b, p + 8, le);
+                    let p_memsz = u32e(&b, p + 20, le);
+                    text_lo = p_vaddr;
+                    text_hi = p_vaddr.saturating_add(p_memsz);
+                }
             }
         }
 
@@ -459,7 +474,8 @@ pub fn run(args: &[String]) -> i32 {
 
     let json = format!(
         "{{\"target\":{},\"arch\":{{\"name\":{},\"class\":{},\"endian\":{},\"machine\":\"0x{:x}\",\
-         \"is_arm\":{},\"float_abi\":{},\"type\":{},\"interp\":{}}},\"needed\":[{}],\
+         \"is_arm\":{},\"float_abi\":{},\"type\":{},\"interp\":{},\
+         \"text_lo\":\"0x{:x}\",\"text_hi\":\"0x{:x}\",\"pie\":{}}},\"needed\":[{}],\
          \"imports\":{{\"count\":{},\"names\":[{}]}},\"flagged\":[{}],\
          \"goform_endpoints_count\":{},\"rodata_clusters\":[{}]}}",
         q(&target),
@@ -471,6 +487,9 @@ pub fn run(args: &[String]) -> i32 {
         q(float_abi),
         q(type_str),
         q(&interp),
+        text_lo,
+        text_hi,
+        e_type == 3,
         needed_json,
         imports.len(),
         imports_json,

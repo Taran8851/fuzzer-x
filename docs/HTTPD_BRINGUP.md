@@ -37,22 +37,40 @@ Result: httpd initializes fully and begins selecting on its listen socket.
   never in the constructor — under the forkserver the constructor is pre-fork,
   so a constructor-time read would pin every exec to the first input.
 
-## Remaining optimization (throughput, not correctness)
+## Throughput: QEMU persistent mode (SOLVED, ~1500x)
 
-The AFL/LibAFL forkserver snapshots at the ELF entry, so httpd re-runs its
-entire init (nvram, ifaddr, cfm connect, listen) on every exec → ~1 exec/s.
-A deferred forkserver that snapshots after init (at the top of the serve loop)
-makes each exec run only request handling.
+The forkserver snapshots at the ELF entry, so httpd re-ran its entire init
+(nvram, ifaddr, cfm connect, listen) on every exec → **~1 exec/s**.
 
-This is wired: `fzxfuzz --entrypoint <hex>` sets `AFL_ENTRYPOINT`, and liboracle
-logs the exact address under `ORACLE_DEBUG` (the PC after `listen()` returns,
-e.g. `0x1bb78` on this image). The shim is already deferred-forkserver safe:
-`slurp` happens in `accept()` (post-snapshot, per child), the listen trigger is
-never drained (stays readable across forks), and later `accept`s return
-`EAGAIN`. Remaining: the exact `AFL_ENTRYPOINT` address/semantics still need
-tuning (the forkserver handshake didn't complete at the first candidate
-address), so httpd campaigns currently run on the correct-but-slow default
-forkserver. Correctness does not depend on it.
+**Solution (HSPFuzzer-style connection reuse):** a QEMU *persistent loop* at the
+serve-function entry. `fzxfuzz --persistent-addr 0x1bc70` sets
+`AFL_QEMU_PERSISTENT_ADDR` + `AFL_QEMU_PERSISTENT_GPR=1` and `is_persistent(true)`;
+qemu snapshots at `0x1bc70` (the accept+handle function), restores GPRs and loops
+it, so each exec runs *only* request handling — init is paid once. The shim
+(gate `ORACLE_PERSISTENT=1`) makes this correct: `accept()` succeeds once per
+iteration (no longer `EAGAIN` after the first), `close()` returns instead of
+`_exit()` so the function can return and qemu can loop, and each iteration
+re-reads a **fresh testcase from `__AFL_SHM_FUZZ`** (LibAFL's shared-memory
+input) rather than a one-shot stdin slurp.
+
+Measured: **~1518 execs/s** (25 s, 38 k execs, 629 edges) — a ~1500x gain.
+`run.sh --target httpd` enables it automatically (`PERSIST_ADDR=` to disable).
+
+> Finding `0x1bc70`: it is the `push {r4,fp,lr}` entry of the function that calls
+> `accept@plt` (at `0x1bcb4`), reads the request and returns — the natural
+> one-connection-per-iteration loop body. Disassemble with the vendored
+> `arm-linux-objdump -d` if re-deriving for another image.
+
+**Superseded:** the earlier `AFL_ENTRYPOINT` deferred-forkserver attempt
+(`--entrypoint 0x1bb78`) — its handshake died after the first child; stock
+AFL++ `-Q` failed identically, confirming a qemuafl entrypoint-snapshot
+limitation rather than a `fzxfuzz` bug. `--entrypoint` remains wired but
+unused; `--persistent-addr` is the supported fast path.
+
+**Remaining caveats (not correctness):** the process is long-lived, so
+per-request allocations accumulate (peak RSS ~665 MB over 25 s) — fine for
+bounded campaigns; and crash capture under the loop should be spot-checked
+against a known-crashing input before quoting httpd finding counts.
 
 ## Reproduce the current state
 

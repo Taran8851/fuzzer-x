@@ -278,6 +278,49 @@ fn minimize(c: &Ctx, data: &[u8], tag: &str) -> Vec<u8> {
     cur
 }
 
+/// Load httpd's `.text` vaddr range from the scout profile (`--scout`, default
+/// `scout.json`). Returns None (→ filter disabled, all PCs treated in-range)
+/// when the file is absent, unparsable, or the target is PIE/ET_DYN (where a
+/// runtime load bias would make the static range meaningless).
+fn load_text_range(path: &str) -> Option<(u32, u32)> {
+    let s = fs::read_to_string(path).ok()?;
+    if let Some(p) = s.find("\"pie\":") {
+        if s[p + 6..].trim_start().starts_with("true") {
+            return None;
+        }
+    }
+    let lo = hex_field(&s, "\"text_lo\":\"0x")?;
+    let hi = hex_field(&s, "\"text_hi\":\"0x")?;
+    if hi > lo {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+fn hex_field(s: &str, pat: &str) -> Option<u32> {
+    let p = s.find(pat)? + pat.len();
+    let rest = &s[p..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(rest.len());
+    u32::from_str_radix(&rest[..end], 16).ok()
+}
+
+/// Is the faulting PC attacker-controlled, i.e. does its 32-bit value (allowing
+/// for the Thumb low bit) appear verbatim in the crash input? A PC outside the
+/// target's `.text` that equals input bytes is a control-flow hijack — the
+/// strongest exploitability signal — NOT a harness artifact, so it must never
+/// be filtered out. Checks both endiannesses and the thumb-masked variants.
+fn pc_is_input_controlled(pc: u32, data: &[u8]) -> bool {
+    let candidates = [pc, pc | 1, pc & !1u32];
+    data.windows(4).any(|w| {
+        let le = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        let be = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
+        candidates.iter().any(|&c| c == le || c == be)
+    })
+}
+
 fn cwe(tag: &str) -> (&'static str, &'static str) {
     match tag {
         "CMD_INJECTION" => ("CWE-78", "OS Command Injection"),
@@ -286,6 +329,7 @@ fn cwe(tag: &str) -> (&'static str, &'static str) {
         "SIGBUS" | "SIG7" => ("CWE-787", "Misaligned / out-of-bounds memory access"),
         "SIGABRT" | "SIG6" => ("CWE-617", "Reachable assertion / abnormal termination"),
         "DOS" => ("CWE-835", "Loop with unreachable exit condition (Denial of Service)"),
+        "MEM_EXHAUSTION" => ("CWE-789", "Memory Allocation with Excessive Size Value"),
         _ => ("CWE-noinfo", "Unclassified fault"),
     }
 }
@@ -371,6 +415,10 @@ pub fn run(args: &[String]) -> i32 {
     let mut md_rows: Vec<String> = Vec::new();
     let mut config_gated_count = 0usize;
     let mut remote_count = 0usize;
+    let mut artifacts_filtered = 0usize;
+    let mut hijack_count = 0usize;
+    let scout_path = opt(args, "--scout").unwrap_or_else(|| "scout.json".into());
+    let text_range = load_text_range(&scout_path);
     let raw = solutions.len();
     let mut seq = 0usize;
 
@@ -471,10 +519,38 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
 
+        // Harness-artifact filter: a signal-crash PC outside httpd's own .text
+        // (liboracle.so, a stubbed fn, or libc) is not a target bug. CMD_INJECTION
+        // / PATH_TRAVERSAL report a caller RA, not a signal PC, so they are exempt.
+        let is_signal_pc =
+            o.kind == "crash" && o.pc.is_some() && !matches!(tag.as_str(), "CMD_INJECTION" | "PATH_TRAVERSAL");
+        let pc_val = o.pc.as_deref().and_then(|p| u32::from_str_radix(p, 16).ok());
+        let in_target_text = match (text_range, is_signal_pc, pc_val) {
+            (Some((lo, hi)), true, Some(pc)) => pc >= lo && pc < hi,
+            _ => true, // filter disabled, non-signal PC, or unparsable → in-range
+        };
+        // A PC outside .text that equals input bytes is NOT an artifact — it's a
+        // control-flow hijack (attacker controls the program counter), the single
+        // strongest exploitability signal. Keep it; never filter it.
+        let control_flow_hijack = text_range.is_some()
+            && is_signal_pc
+            && !in_target_text
+            && pc_val.map(|pc| pc_is_input_controlled(pc, &data)).unwrap_or(false);
+        // Genuine harness artifact: out-of-.text signal PC that is NOT input-controlled
+        // (fault landed in the shim / a stub / libc, not the target's own code).
+        let harness_artifact = text_range.is_some() && is_signal_pc && !in_target_text && !control_flow_hijack;
+        if harness_artifact {
+            artifacts_filtered += 1;
+        }
+        if control_flow_hijack {
+            hijack_count += 1;
+        }
+
         let rec = format!(
             "{{\"id\":{},\"root_cause_hash\":{},\"key\":{},\"tag\":{},\"cwe\":{},\"description\":{},\
              \"severity\":{},\"cvss_v3_score\":{:.1},\"cvss_vector\":{},\
-             \"kind\":{},\"pc\":{},\"signal\":{},\"minimized\":{},\"min_bytes\":{},\
+             \"kind\":{},\"pc\":{},\"signal\":{},\"in_target_text\":{},\"harness_artifact\":{},\"control_flow_hijack\":{},\
+             \"minimized\":{},\"min_bytes\":{},\
              \"network_payload_bytes\":{},\
              \"reachability\":{{\"vector\":\"network (HTTP request)\",\"auth\":{},\"config_gated\":{},\"label\":{}}},\
              \"config_state\":{},\"origin\":{}}}",
@@ -492,6 +568,9 @@ pub fn run(args: &[String]) -> i32 {
                 .map(|p| q(&format!("0x{p}")))
                 .unwrap_or_else(|| "null".into()),
             o.signal,
+            in_target_text,
+            harness_artifact,
+            control_flow_hijack,
             did_min,
             mindata.len(),
             net_payload.len(),
@@ -537,11 +616,14 @@ pub fn run(args: &[String]) -> i32 {
         .map(|c| q(c))
         .collect::<Vec<_>>()
         .join(",");
+    let unique = items2.len().saturating_sub(artifacts_filtered);
     let summary = format!(
-        "{{\"total_raw\":{},\"findings\":{},\"bug_classes_found\":[{}],\
+        "{{\"total_raw\":{},\"findings\":{},\"artifacts_filtered\":{},\"control_flow_hijacks\":{},\"bug_classes_found\":[{}],\
          \"config_gated_count\":{},\"remotely_reachable_count\":{},\"items\":[{}]}}",
         raw,
-        items2.len(),
+        unique,
+        artifacts_filtered,
+        hijack_count,
         classes_json,
         config_gated_count,
         remote_count,
@@ -566,8 +648,7 @@ pub fn run(args: &[String]) -> i32 {
     fs::write(Path::new(&findings).join("REPORT.md"), md).ok();
 
     println!(
-        "[triage] raw={raw} solutions -> {} unique findings ({remote_count} remote, {config_gated_count} config-gated)",
-        items2.len()
+        "[triage] raw={raw} solutions -> {unique} unique findings ({remote_count} remote, {config_gated_count} config-gated, {hijack_count} control-flow hijacks, {artifacts_filtered} harness artifacts filtered)"
     );
     for (folder, key, _) in &items {
         let dupes = *seen.get(key).unwrap_or(&1);

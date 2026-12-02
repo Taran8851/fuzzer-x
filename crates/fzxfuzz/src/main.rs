@@ -77,10 +77,12 @@ fn main() {
     let aqt = opt(&args, "--aqt")
         .unwrap_or_else(|| "third_party/AFLplusplus/afl-qemu-trace".into());
     let entrypoint = opt(&args, "--entrypoint");
+    let persistent = opt(&args, "--persistent-addr");
 
     // Guest environment passed cleanly to afl-qemu-trace via ForkserverExecutorBuilder.
     let mut guest = format!("LD_PRELOAD=/lib/liboracle.so,ORACLE_MODE={mode}");
     guest.push_str(if desock { ",ORACLE_DESOCK=1" } else { ",ORACLE_STDIN_TARGET=1" });
+    if persistent.is_some() { guest.push_str(",ORACLE_PERSISTENT=1"); }
 
     std::fs::create_dir_all(&out).ok();
     let queue_dir = PathBuf::from(&out).join("queue");
@@ -164,13 +166,24 @@ fn main() {
         .env("AFL_INST_LIBS", "1")
         .env("AFL_MAP_SIZE", MAP_SIZE.to_string())
         .debug_child(false)
-        .is_persistent(false)
         .timeout(Duration::from_millis(hang))
         .shmem_provider(&mut shmem_provider);
 
-    if let Some(ref ep) = entrypoint {
-        eprintln!("[fzxfuzz] deferred forkserver AFL_ENTRYPOINT={ep}");
-        builder = builder.env("AFL_ENTRYPOINT", ep).is_deferred_frksrv(true);
+    if let Some(ref pa) = persistent {
+        // QEMU persistent loop (HSPFuzzer-style connection reuse): snapshot at
+        // the serve-function entry, restore GPRs, loop it -- skips httpd's init
+        // on every exec. Same input is reused per iteration in this smoke test.
+        eprintln!("[fzxfuzz] QEMU persistent loop AFL_QEMU_PERSISTENT_ADDR={pa}");
+        builder = builder
+            .is_persistent(true)
+            .env("AFL_QEMU_PERSISTENT_ADDR", pa)
+            .env("AFL_QEMU_PERSISTENT_GPR", "1");
+    } else {
+        builder = builder.is_persistent(false);
+        if let Some(ref ep) = entrypoint {
+            eprintln!("[fzxfuzz] deferred forkserver AFL_ENTRYPOINT={ep}");
+            builder = builder.env("AFL_ENTRYPOINT", ep).is_deferred_frksrv(false);
+        }
     }
 
     let mut executor = builder

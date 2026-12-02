@@ -55,6 +55,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <ucontext.h>
+#include <sys/mman.h>
+#include <sys/shm.h>
 
 #define CFG_PREFIX_LEN 16
 
@@ -278,7 +280,19 @@ int nanosleep(const struct timespec *req, struct timespec *rem) {
 
 static int tainted_shell(const char *s) {
     if (!s || g_input_len == 0) return 0;
-    const char *meta = ";|&$`><\n";
+
+    /* Multi-char shell operators: the sequence must appear in the sink arg
+     * AND in the captured input (taint tie). Bare '&' (the HTTP query-param
+     * separator), '>' and '<' are ordinary request bytes and are NOT
+     * injection triggers; only the real operators "$(", "&&", "||" are. */
+    static const char *seq[] = { "$(", "&&", "||" };
+    for (int i = 0; i < 3; i++) {
+        if (strstr(s, seq[i]) && my_memmem(g_input, g_input_len, seq[i], 2))
+            return 1;
+    }
+
+    /* Single-char separators / substitution: ';' '|' backtick newline. */
+    const char *meta = ";|`\n";
     if (!s[strcspn(s, meta)]) return 0;
     for (const char *p = s; *p; p++) {
         if (strchr(meta, *p)) {
@@ -367,6 +381,50 @@ int open(const char *path, int flags, ...) {
     return sys_open_raw(path, flags, mode);
 }
 
+/* open64(): identical traversal check, forwarded via the same raw syscall. */
+int open64(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (path && g_input_len > 0 && strstr(path, "../")) {
+        const char *trav = strstr(path, "../");
+        size_t cmp_len = strlen(trav);
+        if (cmp_len > 6) cmp_len = 6;
+        if (my_memmem(g_input, g_input_len, trav, cmp_len))
+            fire("PATH_TRAVERSAL", __builtin_return_address(0), path);
+    }
+    return sys_open_raw(path, flags, mode);
+}
+
+/* httpd uses fopen heavily; mirror the open() traversal oracle. No dlsym to
+ * the real fopen (house style), so forward through the existing raw-open path
+ * and wrap the fd with fdopen(). */
+FILE *fopen(const char *path, const char *mode) {
+    if (path && g_input_len > 0 && strstr(path, "../")) {
+        const char *trav = strstr(path, "../");
+        size_t cmp_len = strlen(trav);
+        if (cmp_len > 6) cmp_len = 6;
+        if (my_memmem(g_input, g_input_len, trav, cmp_len))
+            fire("PATH_TRAVERSAL", __builtin_return_address(0), path);
+    }
+    int flags = O_RDONLY;
+    if (mode) {
+        int plus = (strchr(mode, '+') != NULL);
+        if (mode[0] == 'r') flags = plus ? O_RDWR : O_RDONLY;
+        else if (mode[0] == 'w') flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+        else if (mode[0] == 'a') flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+    }
+    int fd = sys_open_raw(path, flags, 0666);
+    if (fd < 0) return NULL;
+    FILE *fp = fdopen(fd, mode);
+    if (!fp) { syscall(SYS_close, fd); return NULL; }
+    return fp;
+}
+
 /* ----------------------------------------------------------------------- */
 /*  (B) ORACLE: MEMORY SIGNALS                                             */
 /* ----------------------------------------------------------------------- */
@@ -407,18 +465,98 @@ static int   g_peer[1024];
 static unsigned char g_pl[INCAP];
 static size_t g_pl_len  = 0;
 static int   g_slurped  = 0;
+static int   g_persist  = 0;        /* 1 = qemu persistent loop                */
+static unsigned char *g_shm = NULL; /* __AFL_SHM_FUZZ testcase buffer          */
 static int   g_stdin_peeled = 0;
 
-/* Peel fixed 16-byte config prefix in NOVEL mode; remainder is the payload. */
+/* ----------------------------------------------------------------------- */
+/*  (B) ORACLE: MEM_EXHAUSTION (CWE-789) + self-contained allocator        */
+/* ----------------------------------------------------------------------- */
+/* Interposing malloc shadows uClibc's everywhere (intra-libc calls go via
+ * the PLT, so there is no dlsym-free way to forward to the real allocator).
+ * We therefore back every allocation from a lazily-mmap'd bump arena; free()
+ * is a no-op (one request per exec, the process _exit()s after serving it,
+ * so leaking is harmless). The hooks fire MEM_EXHAUSTION when a single
+ * request exceeds 256 MiB, gated on g_slurped so init-time allocations
+ * (before the request is read) never trip it.
+ *
+ * OPT-IN ONLY: replacing the target's allocator with a metadata-free bump
+ * arena can MASK heap-corruption bugs (nothing for an overflow to corrupt) and
+ * is not guaranteed safe on a target that allocates >64 MiB per request. So
+ * this whole block is compiled out by default — a default build does NOT
+ * interpose malloc, and httpd runs on the real uClibc allocator (faithful; its
+ * heap bugs still surface as SIGSEGV/SIGABRT). Build with -DORACLE_MEM_ORACLE
+ * to enable the arena + the MEM_EXHAUSTION / CWE-789 oracle for DoS hunting. */
+#ifdef ORACLE_MEM_ORACLE
+#define MEM_THRESHOLD ((size_t)256 * 1024 * 1024)
+#define ARENA_SZ      ((size_t)64  * 1024 * 1024)
+static unsigned char *g_arena = NULL;
+static size_t g_arena_off = 0, g_arena_cap = 0;
+
+static void *arena_alloc(size_t n) {
+    n = (n + 7u) & ~(size_t)7u;                 /* 8-byte align */
+    if (!g_arena || g_arena_off + n + 8 > g_arena_cap) {
+        size_t cap = ARENA_SZ;
+        if (n + 8 > cap) cap = n + 8;
+        void *m = (void *)syscall(SYS_mmap2, 0, cap, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return NULL;
+        g_arena = m; g_arena_cap = cap; g_arena_off = 0;
+    }
+    unsigned char *p = g_arena + g_arena_off;
+    *(size_t *)p = n;                           /* header: usable size */
+    g_arena_off += n + 8;
+    return p + 8;
+}
+
+static void mem_check(size_t n, void *ra) {
+    if (g_slurped && n >= MEM_THRESHOLD)
+        fire("MEM_EXHAUSTION", ra, "oversized allocation request");
+}
+
+void *malloc(size_t n) {
+    mem_check(n, __builtin_return_address(0));
+    return arena_alloc(n);
+}
+void *calloc(size_t a, size_t b) {
+    size_t n = a * b;
+    mem_check(n, __builtin_return_address(0));
+    return arena_alloc(n);                       /* mmap pages are zero-filled */
+}
+void *realloc(void *p, size_t n) {
+    mem_check(n, __builtin_return_address(0));
+    void *q = arena_alloc(n);
+    if (p && q) {
+        size_t old = *((size_t *)p - 1);
+        memcpy(q, p, old < n ? old : n);
+    }
+    return q;
+}
+void free(void *p) { (void)p; }
+#endif /* ORACLE_MEM_ORACLE */
+
+/* Peel fixed 16-byte config prefix in NOVEL mode; remainder is the payload.
+ * Persistent mode: re-read a FRESH testcase from the AFL shared-memory fuzz
+ * buffer (__AFL_SHM_FUZZ: u32 length header + data) on every loop iteration,
+ * so each reused connection carries a different input. Non-persistent mode is
+ * unchanged (slurp stdin exactly once). */
 static void slurp_input(void) {
-    if (g_slurped || !g_desock) return;
+    if (!g_desock) return;
+    if (g_slurped && !g_persist) return;
     g_slurped = 1;
     static unsigned char raw[INCAP];
     size_t total = 0;
-    ssize_t r;
-    while (total < sizeof(raw) &&
-           (r = sys_read(0, raw + total, sizeof(raw) - total)) > 0) {
-        total += (size_t)r;
+    if (g_persist && g_shm) {
+        unsigned int n = *(volatile unsigned int *)g_shm;   /* length header */
+        if (n > INCAP) n = INCAP;
+        memcpy(raw, g_shm + sizeof(unsigned int), n);
+        total = n;
+    } else {
+        ssize_t r;
+        while (total < sizeof(raw) &&
+               (r = sys_read(0, raw + total, sizeof(raw) - total)) > 0) {
+            total += (size_t)r;
+        }
     }
 
     unsigned char *payload = raw;
@@ -513,7 +651,11 @@ int connect(int s, const struct sockaddr *a, socklen_t l) {
 
 int accept(int s, struct sockaddr *a, socklen_t *l) {
     (void)s; (void)a; (void)l;
-    if (g_accepted) { errno = EAGAIN; return -1; }
+    /* Persistent smoke test: qemu loops the serve function, so accept() must
+     * succeed once per iteration (not EAGAIN after the first). The payload is
+     * slurped once and reused each loop -- enough to measure whether looping
+     * avoids the per-exec init cost; real per-iteration inputs come later. */
+    if (g_accepted && !g_persist) { errno = EAGAIN; return -1; }
     slurp_input();
     g_accepted = 1;
     int cp[2];
@@ -539,6 +681,9 @@ int accept4(int s, struct sockaddr *a, socklen_t *l, int flags) {
 int close(int fd) {
     int r = (int)syscall(SYS_close, fd);
     if (g_accepted && fd == g_conn_fd) {
+        /* Persistent: let the serve function return so qemu loops it; do NOT
+         * _exit (that would kill the whole process and defeat the loop). */
+        if (g_persist) { g_conn_fd = -1; return r; }
         DBG("[oracle] close(conn fd %d) -> request served, exit\n", fd);
         _exit(0);
     }
@@ -588,6 +733,14 @@ static void oracle_init(void) {
     const char *mode = getenv("ORACLE_MODE");
     g_novel   = (mode && strcmp(mode, "novel") == 0);
     g_desock  = (getenv("ORACLE_DESOCK") != NULL);
+    g_persist = (getenv("ORACLE_PERSISTENT") != NULL);
+    if (g_persist) {
+        const char *id = getenv("__AFL_SHM_FUZZ_ID");
+        if (id) {
+            void *p = shmat(atoi(id), NULL, 0);     /* attach testcase buffer */
+            if (p != (void *)-1) g_shm = (unsigned char *)p;
+        }
+    }
     g_stdin_t = (getenv("ORACLE_STDIN_TARGET") != NULL);
     g_dbg     = (getenv("ORACLE_DEBUG") != NULL);
     g_log_cfg = (getenv("ORACLE_LOG_CFG") != NULL);

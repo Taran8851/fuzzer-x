@@ -83,8 +83,13 @@ four jobs: **(a)** bring-up shims (NVRAM/Cfm config, `ioctl`/interface answers,
 16-byte config co-fuzzing seam + triage-only `ORACLE_LOG_CFG=1` logger; **(c)**
 beyond-crash oracles — `CMD_INJECTION` (CWE-78 via `system`, `popen`, `execve`
 full `argv`, and Tenda's `doSystemCmd` formatted via `vsnprintf`, all safely swallowed
-for C7), `PATH_TRAVERSAL` (CWE-22 via raw `open` syscall), and `SIGSEGV`/`SIGABRT`/
-`SIGBUS` capture with `arm_pc` / caller `ra`; **(d)** one-connection-per-exec desock.
+for C7), `PATH_TRAVERSAL` (CWE-22 via raw `open`/`open64`/`fopen`), and
+`SIGSEGV`/`SIGABRT`/`SIGBUS` capture with `arm_pc` / caller `ra`; **(d)**
+one-connection-per-exec desock. An optional `MEM_EXHAUSTION` oracle (CWE-789,
+fires on a single >256 MiB allocation) is available as an opt-in build
+(`-DORACLE_MEM_ORACLE`); it is **off by default** because it replaces the
+target's allocator with a bump arena, which can mask heap-corruption bugs, so
+default runs keep the faithful uClibc allocator.
 
 The Rust engine (`crates/fzxfuzz`) drives `afl-qemu-trace` via LibAFL's
 `ForkserverExecutor`, `HitcountsMapObserver` (with `.track_indices()`),
@@ -116,8 +121,16 @@ Host (declared for organizer throughput normalisation):
 | false positives | `0` | `0` | **`0`** |
 
 **Honest false-positive & negative-result analysis (C6 / PS §7):**
-1. Eliminating `httpd`'s startup `nanosleep(1s)` raised emulation throughput from
-   `~1 exec/s` to **`502.9 execs/s`** (~500x speedup).
+1. The forkserver re-ran `httpd`'s entire init (nvram, ifaddr, cfm, listen) on
+   every exec, capping throughput at **`~1 exec/s`**. A QEMU persistent loop
+   (HSPFuzzer-style connection reuse: `AFL_QEMU_PERSISTENT_ADDR` at the
+   serve-function entry `0x1bc70` + GPR restore, each iteration fed a fresh
+   testcase over `__AFL_SHM_FUZZ`; `fzxfuzz --persistent-addr`, shim gate
+   `ORACLE_PERSISTENT`) skips that init and raises measured throughput to
+   **`~1518 execs/s`** (25 s run, 38 k execs; ~1500x). This supersedes the
+   earlier `AFL_ENTRYPOINT` deferred-forkserver attempt, whose handshake died
+   after the first child (stock AFL++ `-Q` failed identically — a qemuafl
+   entrypoint-snapshot limitation, not a `fzxfuzz` bug).
 2. An initial crash on `/goform/ate` (`SIGSEGV:0x3ff32fbc`) was audited via
    `QEMU_STRACE=1` and identified as a `uClibc` LinuxThreads emulation artifact
    (`clone(CLONE_SIGHAND)` → `EINVAL` under `qemu-user`). Stubbing
