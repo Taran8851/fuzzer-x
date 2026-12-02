@@ -361,28 +361,22 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
     return 0;
 }
 
-/* Lightweight Path Traversal oracle (CWE-22): flags input-derived "../"
- * sequences before forwarding to the real kernel open syscall. */
-int open(const char *path, int flags, ...) {
-    mode_t mode = 0;
-    if (flags & O_CREAT) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = (mode_t)va_arg(ap, int);
-        va_end(ap);
-    }
+static int open_impl(const char *path, int flags, mode_t mode, void *ra) {
     if (path && g_input_len > 0 && strstr(path, "../")) {
         const char *trav = strstr(path, "../");
         size_t cmp_len = strlen(trav);
         if (cmp_len > 6) cmp_len = 6;
         if (my_memmem(g_input, g_input_len, trav, cmp_len))
-            fire("PATH_TRAVERSAL", __builtin_return_address(0), path);
+            fire("PATH_TRAVERSAL", ra, path);
     }
     return sys_open_raw(path, flags, mode);
 }
 
-/* open64(): identical traversal check, forwarded via the same raw syscall. */
-int open64(const char *path, int flags, ...) {
+/* Export both `open` and `open64` explicitly via asm names so toolchains with
+ * _FILE_OFFSET_BITS=64 (which redirect `open` -> `open64` in <fcntl.h>) never
+ * emit duplicate `open64` symbols or drop the `open` interposer. */
+int fzx_open(const char *path, int flags, ...) __asm__("open");
+int fzx_open(const char *path, int flags, ...) {
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap;
@@ -390,14 +384,19 @@ int open64(const char *path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    if (path && g_input_len > 0 && strstr(path, "../")) {
-        const char *trav = strstr(path, "../");
-        size_t cmp_len = strlen(trav);
-        if (cmp_len > 6) cmp_len = 6;
-        if (my_memmem(g_input, g_input_len, trav, cmp_len))
-            fire("PATH_TRAVERSAL", __builtin_return_address(0), path);
+    return open_impl(path, flags, mode, __builtin_return_address(0));
+}
+
+int fzx_open64(const char *path, int flags, ...) __asm__("open64");
+int fzx_open64(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
     }
-    return sys_open_raw(path, flags, mode);
+    return open_impl(path, flags, mode, __builtin_return_address(0));
 }
 
 /* httpd uses fopen heavily; mirror the open() traversal oracle. No dlsym to
@@ -544,6 +543,14 @@ static void slurp_input(void) {
     if (!g_desock) return;
     if (g_slurped && !g_persist) return;
     g_slurped = 1;
+    /* Reset per-request state on every persistent loop iteration so taint
+     * capture (g_input_len) never saturates and config steering (g_key_seen)
+     * stays deterministic and matches fresh single-input triage replay. */
+    g_input_len  = 0;
+    g_key_seen   = 0;
+    g_prefix_len = 0;
+    g_pl_len     = 0;
+    g_fired      = 0;
     static unsigned char raw[INCAP];
     size_t total = 0;
     if (g_persist && g_shm) {
