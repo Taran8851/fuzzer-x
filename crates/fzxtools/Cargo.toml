@@ -1,0 +1,11 @@
+[package]
+name = "fzxtools"
+version = "0.1.0"
+edition = "2021"
+
+# std-only on purpose: no external crates, so it builds fully offline (C4)
+# with no cargo-vendor step.
+
+[[bin]]
+name = "fzxtools"
+path = "src/main.rs"

@@ -1,0 +1,7 @@
+# Pinned: LibAFL 0.13.2's observer-lookup (libafl_bolts type_eq) relies on an
+# array-clone specialization that rustc >= ~1.9x no longer honors, which makes
+# every ObserversTuple::get return None. rustc 1.81-1.89 honor it (we pin 1.89, which also supports edition 2024 deps). See
+# docs/TECHNICAL_NOTE.md. fzxtools (std-only) builds on any toolchain.
+[toolchain]
+channel = "1.89.0"
+profile = "minimal"

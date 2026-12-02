@@ -1,0 +1,15 @@
+[package]
+name = "fzxfuzz"
+version = "0.1.0"
+edition = "2021"
+
+# LibAFL engine: a ForkserverExecutor driving afl-qemu-trace (ARM user-mode)
+# with the C liboracle.so preloaded into the guest.
+
+[[bin]]
+name = "fzxfuzz"
+path = "src/main.rs"
+
+[dependencies]
+libafl = "0.13"
+libafl_bolts = "0.13"

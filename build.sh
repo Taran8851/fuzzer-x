@@ -33,12 +33,18 @@ cp -f "$HERE/liboracle.so" "$ROOTFS/lib/" 2>/dev/null \
   && echo "[*] installed liboracle.so into rootfs/lib" \
   || echo "[!] could not copy into $ROOTFS/lib (will preload by abs path)"
 
-# (4) Report engine availability (afl-fuzz + ARM tracer).
-if [ -x "$AFL/afl-fuzz" ] && [ -x "$AFL/afl-qemu-trace" ]; then
-  echo "[*] engine ready: $AFL/afl-fuzz + afl-qemu-trace (arm)"
+# (4) Build the Rust workspace: fzxfuzz (LibAFL engine) + fzxtools (seeds/
+#     triage/metrics). rust-toolchain.toml pins the compiler (see that file).
+echo "[*] building rust workspace (fzxfuzz + fzxtools)"
+export PATH="$HOME/.cargo/bin:$PATH"
+( cd "$HERE" && cargo build --release )
+
+# (5) afl-qemu-trace is still the ARM user-mode qemu the forkserver drives.
+if [ -x "$AFL/afl-qemu-trace" ] && [ -x "$HERE/target/release/fzxfuzz" ]; then
+  echo "[*] engine ready: fzxfuzz (LibAFL) -> afl-qemu-trace (arm)"
 else
-  echo "[!] AFL++ ARM engine not fully built yet:"
-  echo "    afl-fuzz:        $([ -x "$AFL/afl-fuzz" ] && echo ok || echo MISSING)"
-  echo "    afl-qemu-trace:  $([ -x "$AFL/afl-qemu-trace" ] && echo ok || echo MISSING)"
+  echo "[!] engine not fully built:"
+  echo "    afl-qemu-trace: $([ -x "$AFL/afl-qemu-trace" ] && echo ok || echo MISSING)"
+  echo "    fzxfuzz:        $([ -x "$HERE/target/release/fzxfuzz" ] && echo ok || echo MISSING)"
 fi
 echo "[*] build.sh done"

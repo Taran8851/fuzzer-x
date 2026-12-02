@@ -3,7 +3,7 @@
 /test_target/dummy_parser
 /out_*
 /findings
-/findings_test
+/findings_*
 /seeds_baseline
 /seeds_novel
 *.log
@@ -12,3 +12,4 @@
 
 # vendored engine + toolchain (large; re-fetched by build.sh) — keep out of git
 /third_party/
+/target/
